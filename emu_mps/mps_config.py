@@ -110,6 +110,16 @@ class MPSConfig(EmulationConfig):
         solver: Solver = Solver.TDVP,
         **kwargs: Any,
     ):
+        if num_gpus_to_use is not None:
+            warnings.warn(
+                "num_gpus_to_use is deprecated, please use the gpu flag instead.",
+                DeprecationWarning,
+            )
+            if gpu is not None:
+                raise ValueError("Cannot specify both num_gpus_to_use and gpu")
+            else:
+                gpu = bool(num_gpus_to_use)
+
         super().__init__(
             dt=dt,
             precision=precision,
@@ -126,15 +136,6 @@ class MPSConfig(EmulationConfig):
             solver=solver,
             **kwargs,
         )
-        if num_gpus_to_use is not None:
-            warnings.warn(
-                "num_gpus_to_use is deprecated, please use the gpu flag instead.",
-                DeprecationWarning,
-            )
-            if gpu is not None:
-                raise ValueError("Cannot specify both num_gpus_to_use and gpu")
-            else:
-                gpu = bool(num_gpus_to_use)
 
         logger = init_logging(log_level, log_file)
 
