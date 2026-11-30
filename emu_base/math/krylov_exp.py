@@ -39,6 +39,24 @@ def _linear_combination(
     return result
 
 
+def _small_matrix_exp(m: torch.Tensor) -> torch.Tensor:
+    """
+    matrix_exp of the (at most max_krylov_dim + 2)-dimensional CPU matrix T, on
+    one thread: MKL threads matrices of that size, and waking the thread team for
+    each of these sub-millisecond calls can cost several ms on many-core nodes
+    (~10x the call itself on a DGX node at 16 threads), more than all the matvecs
+    of a small state. The state-sized operations keep torch's thread count.
+    """
+    threads = torch.get_num_threads()
+    if threads == 1 or m.device.type != "cpu":
+        return torch.linalg.matrix_exp(m)  # type: ignore[no-any-return]
+    torch.set_num_threads(1)
+    try:
+        return torch.linalg.matrix_exp(m)  # type: ignore[no-any-return]
+    finally:
+        torch.set_num_threads(threads)
+
+
 def krylov_exp_impl(
     op: Callable[[torch.Tensor], torch.Tensor],
     v: torch.Tensor,
@@ -116,7 +134,7 @@ def _krylov_loop(
 
         if n2 < norm_tolerance:
             # Happy breakdown
-            expd = torch.linalg.matrix_exp(T[: j + 1, : j + 1])
+            expd = _small_matrix_exp(T[: j + 1, : j + 1])
             result = _linear_combination(expd[:, 0], lanczos_vectors, initial_norm)
             return KrylovExpResult(
                 result=result, converged=True, happy_breakdown=True, iteration_count=j + 1
@@ -127,7 +145,7 @@ def _krylov_loop(
 
         # Compute exponential of extended T matrix
         T[j + 2, j + 1] = 1  # will be overwritten by line 62 in the next iteration
-        expd = torch.linalg.matrix_exp(T[: j + 3, : j + 3])
+        expd = _small_matrix_exp(T[: j + 3, : j + 3])
 
         # Local truncation error estimation
         err1 = abs(expd[j + 1, 0])
