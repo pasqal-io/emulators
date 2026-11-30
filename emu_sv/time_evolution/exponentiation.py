@@ -64,21 +64,27 @@ class Lanczos(Exponentiation):
     """
     Krylov subspace exponentiation (Lanczos, or Arnoldi for non-Hermitian H).
 
-    exp(-i dt H) = exp(-i (dt/s) H)ˢ exactly, so a step is split into s equal
-    sub-steps, each a Krylov call within the cap on the Krylov dimension, which is
-    `max_krylov_dim` or fewer if the basis vectors would not fit in memory (each
-    iteration stores one state-sized vector, see `krylov_cap`). The split is chosen
-    a priori for a `RydbergHamiltonian`: by Saad's bound, the Lanczos error after m
-    iterations is at most twice the best uniform polynomial approximation of exp
-    of degree m - 1 on the spectrum, and the truncated Chebyshev series (see
-    `exp_chebyshev_coefficients`) is such a polynomial, so its term count bounds
-    the iteration count — for non-Hermitian H up to the Crouzeix–Palencia constant
-    1 + √2, on the Bernstein ellipse enclosing the numerical range. The bound uses
-    the Gershgorin width of the spectrum, so it is conservative. A sub-step that
-    still does not converge, or runs out of GPU memory, is halved and retried: its
-    input is restored by `krylov_exp_impl` and the tolerance stays proportional to
-    the sub-step, so the total error stays at the tolerance. The Lindbladian has
-    no spectral bounds, so density matrices rely on that retry alone.
+    exp(-i dt H) is the product of exp(-i h H) over sub-steps h summing to dt, so a
+    step is split into sub-steps, each a Krylov call within the cap on the Krylov
+    dimension, which is `max_krylov_dim` or fewer if the basis vectors would not
+    fit in memory (each iteration stores one state-sized vector, see `krylov_cap`).
+    The first sub-step is chosen a priori for a `RydbergHamiltonian`: by Saad's
+    bound, the Lanczos error after m iterations is at most twice the best uniform
+    polynomial approximation of exp of degree m - 1 on the spectrum, and the
+    truncated Chebyshev series (see `exp_chebyshev_coefficients`) is such a
+    polynomial, so its term count bounds the iteration count — for non-Hermitian H
+    up to the Crouzeix–Palencia constant 1 + √2, on the Bernstein ellipse
+    enclosing the numerical range. The bound uses the Gershgorin width of the
+    spectrum, so it is conservative, the more so the smaller the cap (the term
+    count has an offset ~ log(1/tolerance) that Lanczos does not need): each
+    sub-step that converges in k iterations is therefore followed by one
+    min(2, budget/k) times longer, budget being the a priori one, which the
+    iteration count, about affine in the sub-step, approaches from below. A
+    sub-step that does not converge, or runs out of GPU memory, is halved and
+    retried, and no longer grown: its input is restored by `krylov_exp_impl`. The
+    tolerance stays proportional to the sub-step, so the total error stays at the
+    tolerance. The Lindbladian has no spectral bounds, so density matrices start
+    from the whole step.
     """
 
     def __init__(self, max_krylov_dim: int = DEFAULT_MAX_KRYLOV_DIM) -> None:
@@ -157,16 +163,22 @@ class Lanczos(Exponentiation):
     ) -> torch.Tensor:
         is_hermitian = isinstance(ham, RydbergHamiltonian) and ham.noise is None
         cap = self.krylov_cap(ham, state)
-        remaining = self.a_priori_substeps(ham, dt, tolerance, cap)
-        substep = dt / remaining
-        substep_tolerance = tolerance / remaining
-        op = ham.make_op(-1j * substep)
+        budget = max(2, int(LANCZOS_ITERATION_MARGIN * cap))
+        substep = dt / self.a_priori_substeps(ham, dt, tolerance, cap)
+        left = dt
         splits = 0
-        while remaining > 0:
-            result = self._try_substep(op, state, is_hermitian, substep_tolerance, cap)
+        while left != 0.0:
+            # the last sub-step takes what is left, not a roundoff-sized remainder
+            last = abs(substep) >= abs(left) * (1 - 1e-9)
+            h = left if last else substep
+            result = self._try_substep(
+                ham.make_op(-1j * h), state, is_hermitian, tolerance * h / dt, cap
+            )
             if result is not None:
-                state = result
-                remaining -= 1
+                state, iterations = result
+                left = 0.0 if last else left - h
+                if splits == 0:
+                    substep *= min(2.0, budget / iterations)
                 continue
             if splits == LANCZOS_MAX_SPLITS:
                 raise RecursionError(
@@ -175,10 +187,7 @@ class Lanczos(Exponentiation):
                     f"{splits} times."
                 )
             splits += 1
-            remaining *= 2
-            substep /= 2
-            substep_tolerance /= 2
-            op = ham.make_op(-1j * substep)
+            substep = h / 2
             logging.getLogger("emulators").info(
                 f"Lanczos step halved to {substep:.3e} (Krylov cap {cap})."
             )
@@ -191,11 +200,11 @@ class Lanczos(Exponentiation):
         is_hermitian: bool,
         tolerance: float,
         cap: int,
-    ) -> torch.Tensor | None:
+    ) -> tuple[torch.Tensor, int] | None:
         """
-        exp(op) state, or None if the Krylov iteration did not converge within `cap`
-        iterations or ran out of GPU memory, `state` being restored either way (see
-        `krylov_exp_impl`).
+        (exp(op) state, Krylov iteration count), or None if the Krylov iteration did
+        not converge within `cap` iterations or ran out of GPU memory, `state` being
+        restored either way (see `krylov_exp_impl`).
         """
         try:
             result = krylov_exp_impl(
@@ -213,7 +222,7 @@ class Lanczos(Exponentiation):
             # the Krylov basis is released: hand its memory back to the allocator
             torch.cuda.empty_cache()
             return None
-        return result.result if result.converged else None
+        return (result.result, result.iteration_count) if result.converged else None
 
 
 class Chebyshev(Exponentiation):
