@@ -5,7 +5,7 @@ import logging
 import torch
 
 from pulser.backend.state import State, Eigenstate
-from emu_base import DEVICE_COUNT, apply_measurement_errors
+from emu_base import DEVICE_COUNT, apply_measurement_errors, basis_state_from_index
 from emu_mps.algebra import add_factors, scale_factors
 from emu_mps.utils import (
     truncate_impl,
@@ -105,6 +105,13 @@ class MPS(State[complex, torch.Tensor]):
     def n_qudits(self) -> int:
         """The number of qudits in the state."""
         return self.num_sites
+
+    def get_basis_state_from_index(self, index: int) -> str:
+        """
+        Returns the basis state at position `index` of the state vector,
+        e.g. 'ggg' for index 0 and 'rgg' for index 4 with 3 qubits in ('r', 'g').
+        """
+        return basis_state_from_index(self, index)
 
     @classmethod
     def make(
