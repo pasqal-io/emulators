@@ -596,10 +596,12 @@ def test_end_to_end_random_effective_noise():
     # n_trajectories is kept small here for performance reasons. The pinned value
     # is one realisation: the constant pulse is evolved as a single fused step, and
     # the jump times are located within JUMP_TIME_TOLERANCE_FRACTION * dt of the
-    # exact ones, at points that depend on the bracketing interval.
+    # exact ones, at points that depend on the bracketing interval (the chunks of
+    # max_jump_search_step). Such a shift can add or remove a jump near the end of
+    # a trajectory, which shifts the random draws of all the following ones.
     assert torch.allclose(
         result_mc.occupation[-1],
-        torch.tensor([0.8371, 0.8349], dtype=torch.float64),
+        torch.tensor([0.8388, 0.8363], dtype=torch.float64),
         atol=1e-4,
     )
 

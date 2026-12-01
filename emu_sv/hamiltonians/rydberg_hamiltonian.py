@@ -227,7 +227,7 @@ class RydbergHamiltonian:
         instead of being built again.
         """
         d = self._create_diagonal()
-        return (d, *self._bounds(d.real), *self._imag_bounds())
+        return (d, *self._bounds(d.real), *self.imag_bounds())
 
     def _bounds(self, real_diag: torch.Tensor) -> tuple[float, float, float]:
         """(min(d) - R, max(d) + R, R) for `spectral_bounds`, with a single sync."""
@@ -236,7 +236,7 @@ class RydbergHamiltonian:
         d_min, d_max, radius = torch.stack((d_min, d_max, radius)).tolist()
         return d_min - radius, d_max + radius, radius
 
-    def _imag_bounds(self) -> tuple[float, float]:
+    def imag_bounds(self) -> tuple[float, float]:
         """(im_lower, im_upper) of `spectral_bounds`: -(max, min) eigenvalue of Γ."""
         if self.noise is None:
             return 0.0, 0.0

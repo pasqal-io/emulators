@@ -1,4 +1,6 @@
 import inspect
+import math
+import random
 from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 import torch
@@ -19,6 +21,7 @@ from emu_sv.hamiltonians import (
     RydbergHamiltonian,
 )
 import emu_sv.time_evolution.exponentiation as time_evolution_exponentiation
+from emu_sv.time_evolution.steppers import MC_MAX_LOG_DECAY, max_jump_search_step
 import emu_sv.time_evolution.torch as time_evolution_torch
 from emu_base.math.double_krylov import double_krylov
 from emu_base.math.krylov_exp import DEFAULT_MAX_KRYLOV_DIM, krylov_exp, krylov_exp_impl
@@ -562,3 +565,74 @@ def test_monte_carlo_jump_time_tolerance_from_config_dt():
 
     assert isinstance(impl.stepper, EvolveMonteCarlo)
     assert impl.stepper.jump_time_tolerance == pytest.approx(0.1 * 10 * 1e-3)
+
+
+def test_max_jump_search_step():
+    """norm² decays at most like exp(2·im_lower·t): the step bounds that decay"""
+    ones = torch.ones(3, dtype=torch.float64)
+    interactions = torch.zeros(3, 3, dtype=torch.float64)
+    noiseless = RydbergHamiltonian(
+        omegas=ones,
+        deltas=ones,
+        phis=0 * ones,
+        interaction_matrix=interactions,
+        device=torch.device("cpu"),
+        noise=None,
+    )
+    assert max_jump_search_step(noiseless) == math.inf
+
+    rate = 5.0
+    lindblad = math.sqrt(rate) * torch.tensor([[0, 0], [1, 0]], dtype=torch.complex128)
+    noisy = EvolveMonteCarlo(
+        Chebyshev(), DEFAULT_MAX_KRYLOV_DIM, RydbergHamiltonian
+    ).get_hamiltonian(ones, ones, 0 * ones, [lindblad], interactions, torch.device("cpu"))
+    # Γ = ½∑L†L = rate/2 |r⟩⟨r| per qubit, so |im_lower| = 3·rate/2
+    assert max_jump_search_step(noisy, 4.0) == pytest.approx(4.0 / (3 * rate))
+    assert max_jump_search_step(noisy) == pytest.approx(MC_MAX_LOG_DECAY / (3 * rate))
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("exponentiator", [Chebyshev(), Lanczos()])
+def test_monte_carlo_long_interval_matches_short_steps(exponentiator):
+    """
+    One long (fused) step gives the same trajectory as many short ones. The norm decays
+    by ~e^-100 over the long step: evolving back from its end to locate the jumps would
+    amplify roundoff beyond any precision, so the search must stay within short chunks.
+    """
+    nqubits, rate, duration, nshort = 6, 5.0, 10.0, 1000
+    torch.manual_seed(0)
+    interactions = torch.rand(nqubits, nqubits, dtype=torch.float64)
+    interactions = interactions + interactions.T
+    interactions.fill_diagonal_(0.0)
+    omegas = torch.full((nqubits,), 5.0, dtype=torch.float64)
+    deltas = torch.ones(nqubits, dtype=torch.float64)
+    phis = torch.zeros(nqubits, dtype=torch.float64)
+    lindblads = [math.sqrt(rate) * torch.tensor([[0, 0], [1, 0]], dtype=torch.complex128)]
+    initial = torch.zeros(2**nqubits, dtype=torch.complex128)
+    initial[0] = 1.0  # all qubits in r
+
+    def run(steps: int) -> torch.Tensor:
+        random.seed(1234)
+        stepper = EvolveMonteCarlo(
+            exponentiator,
+            DEFAULT_MAX_KRYLOV_DIM,
+            RydbergHamiltonian,
+            jump_time_tolerance=1e-9,
+        )
+        state = initial.clone()
+        for _ in range(steps):
+            state, _ = stepper.apply(
+                duration / steps,
+                omegas,
+                deltas,
+                phis,
+                interactions,
+                state,
+                1e-10,
+                lindblads,
+            )
+        return state
+
+    long, short = run(1), run(nshort)
+    assert long.norm() <= 1.0 + 1e-12
+    assert torch.allclose(long, short, atol=1e-6)

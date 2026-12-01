@@ -1,3 +1,4 @@
+import math
 import torch
 import random
 from typing import cast
@@ -9,6 +10,28 @@ from emu_sv.time_evolution import BaseStepper, Exponentiation
 from .torch import DifferentiableStateVectorEvolution
 
 JUMP_TIME_TOLERANCE_FRACTION = 0.1
+# The largest drop of ln‖ψ‖² allowed over one chunk of the Monte Carlo jump search (see
+# `max_jump_search_step`). Locating a jump evolves backwards within a chunk, which
+# amplifies the relative error of the state by up to e^MC_MAX_LOG_DECAY ≈ 55: over a
+# longer step, evolving back from a strongly decayed state is ill-conditioned. A
+# batched Monte Carlo solver would want it smaller (~0.1-1) for efficiency: it sets how
+# many trajectories jump per chunk.
+MC_MAX_LOG_DECAY = 4.0
+
+
+def max_jump_search_step(
+    ham: RydbergHamiltonian, max_log_decay: float = MC_MAX_LOG_DECAY
+) -> float:
+    """
+    The longest time over which ‖ψ‖² can drop by at most a factor e^-max_log_decay
+    under the non-Hermitian H = H₀ - iΓ, whatever ψ: d‖ψ‖²/dt = -2⟨ψ|Γ|ψ⟩ ≥ 2·im_lower‖ψ‖²,
+    im_lower being the lower bound of Im of the numerical range (`imag_bounds`).
+    math.inf without noise.
+    """
+    im_lower, _ = ham.imag_bounds()
+    if im_lower == 0.0:
+        return math.inf
+    return max_log_decay / (2.0 * -im_lower)
 
 
 class EvolveStateVector(BaseStepper):
@@ -125,6 +148,11 @@ class EvolveMonteCarlo(BaseStepper):
     A jump time is located to `JUMP_TIME_TOLERANCE_FRACTION` of the time step, or
     to `jump_time_tolerance` if that is smaller: the backend sets it from the
     configured step, so fusing time steps does not coarsen the jump times.
+
+    The jumps are searched for in chunks of at most `max_jump_search_step`, over
+    which the norm can decay by at most e^-MC_MAX_LOG_DECAY: Brent's method evolves
+    backwards from the end of a chunk, and doing so from a state decayed over a long
+    (fused) step would amplify its roundoff beyond any precision.
     """
 
     def __init__(
@@ -237,24 +265,29 @@ class EvolveMonteCarlo(BaseStepper):
         # The below is used for batch computation of noise collapse weights.
         aggregated_lindblad_ops = stacked.conj().transpose(1, 2) @ stacked
 
+        chunk = max_jump_search_step(ham)
         while abs(dt - current_time) > 1e-5:
             old_norm_gap = new_norm_gap
-            state = self.evolve(dt - current_time, ham, state, krylov_tolerance)
+            # the last chunk takes what is left, not a roundoff-sized remainder
+            chunk_end = (
+                dt if dt - current_time <= chunk * (1 + 1e-9) else current_time + chunk
+            )
+            state = self.evolve(chunk_end - current_time, ham, state, krylov_tolerance)
 
             new_norm_gap = (
                 torch.linalg.vector_norm(state).item() ** 2 - self.jump_threshold
             )
             if new_norm_gap > 0.0:
-                break
+                current_time = chunk_end
             else:
                 root_finder = BrentsRootFinder(
                     start=current_time,
-                    end=dt,
+                    end=chunk_end,
                     f_start=old_norm_gap,
                     f_end=new_norm_gap,
                     epsilon=tol,
                 )
-                current_time = dt
+                current_time = chunk_end
                 while not root_finder.is_converged(tolerance=tol):
                     target_time = root_finder.get_next_abscissa()
                     state = self.evolve(
