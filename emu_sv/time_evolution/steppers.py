@@ -10,28 +10,23 @@ from emu_sv.time_evolution import BaseStepper, Exponentiation
 from .torch import DifferentiableStateVectorEvolution
 
 JUMP_TIME_TOLERANCE_FRACTION = 0.1
-# The largest drop of ln‖ψ‖² allowed over one chunk of the Monte Carlo jump search (see
-# `max_jump_search_step`). Locating a jump evolves backwards within a chunk, which
-# amplifies the relative error of the state by up to e^MC_MAX_LOG_DECAY ≈ 55: over a
-# longer step, evolving back from a strongly decayed state is ill-conditioned. A
-# batched Monte Carlo solver would want it smaller (~0.1-1) for efficiency: it sets how
-# many trajectories jump per chunk.
-MC_MAX_LOG_DECAY = 4.0
-
-
-def max_jump_search_step(
-    ham: RydbergHamiltonian, max_log_decay: float = MC_MAX_LOG_DECAY
-) -> float:
-    """
-    The longest time over which ‖ψ‖² can drop by at most a factor e^-max_log_decay
-    under the non-Hermitian H = H₀ - iΓ, whatever ψ: d‖ψ‖²/dt = -2⟨ψ|Γ|ψ⟩ ≥ 2·im_lower‖ψ‖²,
-    im_lower being the lower bound of Im of the numerical range (`imag_bounds`).
-    math.inf without noise.
-    """
-    im_lower, _ = ham.imag_bounds()
-    if im_lower == 0.0:
-        return math.inf
-    return max_log_decay / (2.0 * -im_lower)
+# The largest drop of ln‖ψ‖² over a chunk of the Monte Carlo jump search that may
+# contain a jump (see `EvolveMonteCarlo.jump_search_step`), whatever the state: d ln‖ψ‖²/dt
+# ≥ 2·im_lower. Locating a jump evolves backwards within a chunk, which amplifies the
+# relative error of the state by up to e^MC_MAX_LOG_DECAY ≈ 7: over a longer step,
+# evolving back from a strongly decayed state is ill-conditioned. The chunks are
+# normally shorter, set by the predicted jump time; this cap matters when that
+# prediction is far off, e.g. from a state with no decay yet whose decay rate then
+# rises (a quench from all-g under relaxation). Benchmarked over qubit numbers, noise
+# types, rates and quench parameters, 2 is within 0.7-1.1x of the fastest fixed cap
+# without prediction, 4 up to 1.4x at low rates.
+MC_MAX_LOG_DECAY = 2.0
+# A chunk of the jump search ends this many times further than the jump time predicted
+# from the current decay rate of the norm (see `EvolveMonteCarlo.jump_search_step`),
+# so that the jump usually falls in it, near its end: Brent's method then starts from
+# a tight bracket, and the evolution past the jump that it has to undo is short. In
+# the same benchmarks, 1.2 beat 1.5, 2 and 3 in nearly every case.
+MC_JUMP_PREDICTION_MARGIN = 1.2
 
 
 class EvolveStateVector(BaseStepper):
@@ -149,10 +144,13 @@ class EvolveMonteCarlo(BaseStepper):
     to `jump_time_tolerance` if that is smaller: the backend sets it from the
     configured step, so fusing time steps does not coarsen the jump times.
 
-    The jumps are searched for in chunks of at most `max_jump_search_step`, over
-    which the norm can decay by at most e^-MC_MAX_LOG_DECAY: Brent's method evolves
-    backwards from the end of a chunk, and doing so from a state decayed over a long
-    (fused) step would amplify its roundoff beyond any precision.
+    The jumps are searched for in chunks, see `jump_search_step`: a chunk in which
+    the bounds on the decay rate rule out a jump is taken whole; one that may contain
+    a jump ends a bit after the jump time predicted from the current decay rate, so
+    the bracket of Brent's method is tight, and spans at most e^-MC_MAX_LOG_DECAY of
+    decay: Brent's method evolves backwards from the end of a chunk, and doing so
+    from a state decayed over a long (fused) step would amplify its roundoff beyond
+    any precision.
     """
 
     def __init__(
@@ -186,6 +184,45 @@ class EvolveMonteCarlo(BaseStepper):
             noise=compute_noise_from_lindbladians(pulser_lindblads),
             interaction_diag=interaction_diag,
         )
+
+    def jump_search_step(
+        self,
+        state: torch.Tensor,
+        ham: RydbergHamiltonian,
+        norm2: float,
+        remaining: float,
+        im_bounds: tuple[float, float],
+        min_step: float,
+    ) -> float:
+        """
+        The length of the next chunk of the jump search, from `state`, of squared norm
+        `norm2`, with `remaining` time left in the step. Under H = H₀ - iΓ, the decay
+        rate d ln‖ψ‖²/dt = 2·Im⟨ψ|H|ψ⟩/‖ψ‖² lies within 2·`im_bounds` (`imag_bounds`):
+        ‖ψ‖² cannot reach the jump threshold before t_min = ln(‖ψ‖²/threshold) /
+        (2|im_lower|), and reaches it by t_max, the same with im_upper. So the chunk
+        - is all the remaining time if t_min covers it: no jump can happen, and nothing
+          is computed. With unfused steps at realistic rates, this is nearly every step.
+        - otherwise ends `MC_JUMP_PREDICTION_MARGIN` times further than the jump time
+          predicted from the current decay rate (one product with H), within
+          [t_min, t_max], and spans at most `MC_MAX_LOG_DECAY` of decay unless it is
+          t_min, which contains no jump for Brent's method to evolve back over.
+        These bounds need no product with H: a batched solver can get them for all
+        trajectories at once.
+        """
+        im_lower, im_upper = im_bounds
+        if im_lower == 0.0:
+            return remaining  # no decay, no jump
+        log_gap = math.log(max(norm2 / self.jump_threshold, 1.0))
+        # a bit short of the bound, so that roundoff cannot cross the threshold
+        no_jump = 0.99 * log_gap / (2.0 * -im_lower)
+        if no_jump >= remaining:
+            return remaining
+        longest = MC_MAX_LOG_DECAY / (2.0 * -im_lower)
+        if im_upper < 0.0:
+            longest = min(longest, log_gap / (2.0 * -im_upper))
+        decay = -2.0 * float(torch.vdot(state, ham * state).imag)
+        predicted = norm2 * log_gap / decay if decay > 0.0 else math.inf
+        return max(min_step, no_jump, min(longest, MC_JUMP_PREDICTION_MARGIN * predicted))
 
     def evolve(
         self,
@@ -265,9 +302,17 @@ class EvolveMonteCarlo(BaseStepper):
         # The below is used for batch computation of noise collapse weights.
         aggregated_lindblad_ops = stacked.conj().transpose(1, 2) @ stacked
 
-        chunk = max_jump_search_step(ham)
+        im_bounds = ham.imag_bounds()
         while abs(dt - current_time) > 1e-5:
             old_norm_gap = new_norm_gap
+            chunk = self.jump_search_step(
+                state,
+                ham,
+                norm2=new_norm_gap + self.jump_threshold,
+                remaining=dt - current_time,
+                im_bounds=im_bounds,
+                min_step=tol,
+            )
             # the last chunk takes what is left, not a roundoff-sized remainder
             chunk_end = (
                 dt if dt - current_time <= chunk * (1 + 1e-9) else current_time + chunk

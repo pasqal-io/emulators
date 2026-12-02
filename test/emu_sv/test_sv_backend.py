@@ -21,7 +21,10 @@ from emu_sv.hamiltonians import (
     RydbergHamiltonian,
 )
 import emu_sv.time_evolution.exponentiation as time_evolution_exponentiation
-from emu_sv.time_evolution.steppers import MC_MAX_LOG_DECAY, max_jump_search_step
+from emu_sv.time_evolution.steppers import (
+    MC_JUMP_PREDICTION_MARGIN,
+    MC_MAX_LOG_DECAY,
+)
 import emu_sv.time_evolution.torch as time_evolution_torch
 from emu_base.math.double_krylov import double_krylov
 from emu_base.math.krylov_exp import DEFAULT_MAX_KRYLOV_DIM, krylov_exp, krylov_exp_impl
@@ -567,30 +570,6 @@ def test_monte_carlo_jump_time_tolerance_from_config_dt():
     assert impl.stepper.jump_time_tolerance == pytest.approx(0.1 * 10 * 1e-3)
 
 
-def test_max_jump_search_step():
-    """norm² decays at most like exp(2·im_lower·t): the step bounds that decay"""
-    ones = torch.ones(3, dtype=torch.float64)
-    interactions = torch.zeros(3, 3, dtype=torch.float64)
-    noiseless = RydbergHamiltonian(
-        omegas=ones,
-        deltas=ones,
-        phis=0 * ones,
-        interaction_matrix=interactions,
-        device=torch.device("cpu"),
-        noise=None,
-    )
-    assert max_jump_search_step(noiseless) == math.inf
-
-    rate = 5.0
-    lindblad = math.sqrt(rate) * torch.tensor([[0, 0], [1, 0]], dtype=torch.complex128)
-    noisy = EvolveMonteCarlo(
-        Chebyshev(), DEFAULT_MAX_KRYLOV_DIM, RydbergHamiltonian
-    ).get_hamiltonian(ones, ones, 0 * ones, [lindblad], interactions, torch.device("cpu"))
-    # Γ = ½∑L†L = rate/2 |r⟩⟨r| per qubit, so |im_lower| = 3·rate/2
-    assert max_jump_search_step(noisy, 4.0) == pytest.approx(4.0 / (3 * rate))
-    assert max_jump_search_step(noisy) == pytest.approx(MC_MAX_LOG_DECAY / (3 * rate))
-
-
 @pytest.mark.usefixtures("restore_rng_state")
 @pytest.mark.parametrize("exponentiator", [Chebyshev(), Lanczos()])
 def test_monte_carlo_long_interval_matches_short_steps(exponentiator):
@@ -607,9 +586,9 @@ def test_monte_carlo_long_interval_matches_short_steps(exponentiator):
     omegas = torch.full((nqubits,), 5.0, dtype=torch.float64)
     deltas = torch.ones(nqubits, dtype=torch.float64)
     phis = torch.zeros(nqubits, dtype=torch.float64)
-    lindblads = [math.sqrt(rate) * torch.tensor([[0, 0], [1, 0]], dtype=torch.complex128)]
+    lindblads = [math.sqrt(rate) * torch.tensor([[0, 1], [0, 0]], dtype=torch.complex128)]
     initial = torch.zeros(2**nqubits, dtype=torch.complex128)
-    initial[0] = 1.0  # all qubits in r
+    initial[-1] = 1.0  # all qubits in r
 
     def run(steps: int) -> torch.Tensor:
         random.seed(1234)
@@ -636,3 +615,53 @@ def test_monte_carlo_long_interval_matches_short_steps(exponentiator):
     long, short = run(1), run(nshort)
     assert long.norm() <= 1.0 + 1e-12
     assert torch.allclose(long, short, atol=1e-6)
+
+
+def test_jump_search_step():
+    """
+    Relaxation and dephasing, each at rate 2: Γ = ½∑L†L = ½𝟙 + |r⟩⟨r| per qubit, so
+    d ln‖ψ‖²/dt lies within [-3n, -n]: -3n with all qubits in r, -n with all in g.
+    """
+    nqubits = 3
+    relaxation = math.sqrt(2.0) * torch.tensor([[0, 1], [0, 0]], dtype=torch.complex128)
+    dephasing = torch.tensor([[1, 0], [0, -1]], dtype=torch.complex128)
+    ones = torch.ones(nqubits, dtype=torch.float64)
+    stepper = EvolveMonteCarlo(Chebyshev(), DEFAULT_MAX_KRYLOV_DIM, RydbergHamiltonian)
+    ham = stepper.get_hamiltonian(
+        ones,
+        ones,
+        0 * ones,
+        [relaxation, dephasing],
+        torch.rand(nqubits, nqubits, dtype=torch.float64),
+        torch.device("cpu"),
+    )
+    bounds = ham.imag_bounds()
+    assert bounds == pytest.approx((-1.5 * nqubits, -0.5 * nqubits))
+    all_r = torch.zeros(2**nqubits, dtype=torch.complex128)
+    all_r[-1] = 1.0
+    all_g = torch.zeros(2**nqubits, dtype=torch.complex128)
+    all_g[0] = 1.0
+
+    def step(state, log_gap, remaining=10.0):
+        """with ln(‖ψ‖²/threshold) = log_gap left to decay"""
+        stepper.jump_threshold = math.exp(-log_gap)
+        return stepper.jump_search_step(state, ham, 1.0, remaining, bounds, 1e-6)
+
+    t_min, t_max = 0.5 / (3 * nqubits), 0.5 / nqubits
+    # no jump can happen before t_min: all of a shorter remainder is one chunk
+    assert step(all_r, 0.5, remaining=0.9 * t_min) == 0.9 * t_min
+    # all in r, the norm decays as fast as it can: the margin over the prediction
+    assert step(all_r, 0.5) == pytest.approx(MC_JUMP_PREDICTION_MARGIN * t_min)
+    # all in g, as slowly as it can: the jump happens by t_max
+    assert step(all_g, 0.5) == pytest.approx(t_max)
+    # spanning at most MC_MAX_LOG_DECAY of decay, if a jump can happen
+    assert step(all_g, 1.5) == pytest.approx(MC_MAX_LOG_DECAY / (3 * nqubits))
+    assert step(all_g, 20.0) == pytest.approx(0.99 * 20.0 / (3 * nqubits))
+    # at the threshold: the smallest step
+    assert step(all_r, 0.0) == 1e-6
+
+    noiseless = stepper.get_hamiltonian(
+        ones, ones, 0 * ones, [0 * relaxation], torch.zeros(3, 3), torch.device("cpu")
+    )
+    no_decay = noiseless.imag_bounds()
+    assert stepper.jump_search_step(all_r, noiseless, 1.0, 10.0, no_decay, 1e-6) == 10.0
