@@ -198,6 +198,13 @@ def test_num_gpus_deprecated() -> None:
         MPSConfig(num_gpus_to_use=1)
 
 
+@pytest.mark.parametrize("num_gpus_to_use, expected_gpu", [(0, False), (1, True)])
+def test_num_gpus_to_use_sets_gpu(num_gpus_to_use: int, expected_gpu: bool) -> None:
+    with pytest.warns(DeprecationWarning):
+        config = MPSConfig(num_gpus_to_use=num_gpus_to_use)
+    assert config.gpu is expected_gpu
+
+
 def test_observable_tensors_moved_to_config_device():
     """Observables create their tensors on cpu, the config has to move them
     to the device the simulation runs on."""
