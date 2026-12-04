@@ -13,6 +13,7 @@ from .utils import (
     get_max_rss_cpu,
     get_max_rss_gpu,
     apply_measurement_errors,
+    basis_state_from_index,
     unix_like,
     init_logging,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "DEFAULT_MAX_KRYLOV_DIM",
     "DEVICE_COUNT",
     "apply_measurement_errors",
+    "basis_state_from_index",
     "unix_like",
     "init_logging",
 ]

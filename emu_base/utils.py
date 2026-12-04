@@ -1,10 +1,12 @@
 from collections import Counter
 import random
+import numpy as np
 import torch
 import os
 import logging
 import sys
 from pathlib import Path
+from pulser.backend.state import State
 
 unix_like = os.name != "nt"
 if unix_like:
@@ -135,3 +137,19 @@ def apply_measurement_errors(
             result[bitstring_with_error] += 1
 
     return result
+
+
+def basis_state_from_index(state: State, index: int) -> str:
+    """
+    Same as pulser's State.get_basis_state_from_index, but for the emulators'
+    numerical representation, which stores the "one" state at index 1 and "x"
+    at index 2, whatever the order of state.eigenstates (e.g. g, r, x).
+    """
+    if index < 0:
+        raise ValueError(f"'index' must be a non-negative integer; got {index} instead.")
+    one = state.infer_one_state()
+    labels = [e for e in state.eigenstates if e not in (one, "x")] + [one, "x"]
+    return "".join(
+        labels[int(digit)]
+        for digit in np.base_repr(index, base=state.qudit_dim).zfill(state.n_qudits)
+    )

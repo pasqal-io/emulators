@@ -5,7 +5,7 @@ import math
 from pulser.backend.state import Eigenstate
 from typing import Sequence, TypeVar, Type, Mapping
 from emu_base import DEVICE_COUNT
-from emu_base import apply_measurement_errors
+from emu_base import apply_measurement_errors, basis_state_from_index
 from emu_sv.utils import index_to_bitstring, sample_indices
 from collections import Counter
 
@@ -36,6 +36,13 @@ class DenseState(State[complex, torch.Tensor]):
         """The number of qudits in the state."""
         nqudits = math.log2(self.data.shape[0])
         return int(nqudits)
+
+    def get_basis_state_from_index(self, index: int) -> str:
+        """
+        Returns the basis state at position `index` of the state vector,
+        e.g. 'ggg' for index 0 and 'rgg' for index 4 with 3 qubits in ('r', 'g').
+        """
+        return basis_state_from_index(self, index)
 
     def sample(
         self,
