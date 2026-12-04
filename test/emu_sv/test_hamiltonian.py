@@ -327,9 +327,15 @@ def test_kernel_probe_failure_falls_back() -> None:
 @pytest.mark.usefixtures("restore_rng_state")
 @pytest.mark.parametrize(
     "N, with_phase, with_noise, low_qubits",
-    [(n, p, nz, None) for n in [8, 11] for p in [False, True] for nz in [False, True]]
-    # cache-blocked: the leading 11 - low_qubits qubits are applied in a second pass
-    + [(11, p, nz, low) for p, nz, low in [(False, False, 8), (True, True, 9)]],
+    # 1 and 4 qubits: a single program smaller than a warp; 12: several programs
+    [
+        (n, p, nz, None)
+        for n in [1, 4, 8, 12]
+        for p in [False, True]
+        for nz in [False, True]
+    ]
+    # cache-blocked: the leading 12 - low_qubits qubits are applied in a second pass
+    + [(12, p, nz, low) for p, nz, low in [(False, False, 10), (True, True, 11)]],
 )
 def test_fused_kernel_matches_torch(
     N: int,

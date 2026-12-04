@@ -59,9 +59,9 @@ try:
 except ImportError:
     triton = None
 
-BLOCK = 256
-# Below this many qubits the torch path is launch-bound and already cheap.
-MIN_QUBITS = 8
+# Largest number of basis states per program (see `_block`): 1024 is the most threads
+# a CUDA block can have.
+MAX_BLOCK = 1024
 # From this many qubits, offsets into the interleaved (re, im) float64 view
 # no longer fit in 32 bits.
 WIDE_QUBITS = 30
@@ -71,9 +71,27 @@ WIDE_QUBITS = 30
 # - the first pass does the bits below LOW_QUBITS (neighbours at most 4 MB away);
 # - two passes are used from BLOCKED_QUBITS qubits, i.e. when a single pass would
 #   miss on more than the 3 bits that the second pass costs.
-# LOW_QUBITS must be at least log2(BLOCK), so that the second pass permutes blocks.
+# LOW_QUBITS must be at least log2(MAX_BLOCK), so that the second pass permutes blocks.
 LOW_QUBITS = 19
 BLOCKED_QUBITS = 23
+
+
+def _block(nqubits: int) -> int:
+    """
+    Number of basis states per program, with one thread for each: as many as a CUDA
+    block allows, or the whole state when it is smaller than that.
+
+    The neighbours x[k ^ bit_n] within the block of k were loaded by the same program,
+    so they are found in the L1 cache of its SM, while those in other blocks go to
+    the L2 cache, whose throughput bounds the kernel. A large block thus saves L2
+    traffic: 1024 states cover the 10 lowest bits.
+    """
+    return min(MAX_BLOCK, 1 << nqubits)
+
+
+def _warps(block: int) -> int:
+    """Warps of a program of `block` states: 32 threads each, one thread per state."""
+    return max(1, block // 32)
 
 
 if triton is not None:
@@ -283,9 +301,9 @@ def _kernels_work(device: torch.device) -> bool:
     tiny kernel.
     """
     try:
-        x = torch.arange(BLOCK, dtype=torch.float64, device=device)
+        x = torch.arange(MAX_BLOCK, dtype=torch.float64, device=device)
         out = torch.empty_like(x)
-        _add_kernel[(1,)](x, x, out, BLOCK=BLOCK)
+        _add_kernel[(1,)](x, x, out, BLOCK=MAX_BLOCK, num_warps=_warps(MAX_BLOCK))
         if torch.equal(out, 2 * x):
             return True
         reason = "the test kernel returned wrong results"
@@ -306,20 +324,21 @@ def _make_diagonal(
     per-qubit detuning (and noise) terms of `table`. Real, or complex128 with `noise`.
     """
     nqubits = interaction_diag.numel().bit_length() - 1
+    block = _block(nqubits)
     out = torch.empty(
         interaction_diag.numel(),
         dtype=torch.complex128 if noise else torch.float64,
         device=interaction_diag.device,
     )
-    _diagonal_kernel[(interaction_diag.numel() // BLOCK,)](
+    _diagonal_kernel[(interaction_diag.numel() // block,)](
         interaction_diag,
         table,
         torch.view_as_real(out) if noise else out,
         NQUBITS=nqubits,
         NOISE=noise,
         WIDE=nqubits >= WIDE_QUBITS,
-        BLOCK=BLOCK,
-        num_warps=8,  # BLOCK/32 since 32 threads in a warp
+        BLOCK=block,
+        num_warps=_warps(block),
     )
     return out
 
@@ -361,13 +380,15 @@ def _apply(
     nqubits = x.numel().bit_length() - 1
     assert table.shape[0] // 8 == nqubits
     noise = diag.is_complex()
+    block = _block(nqubits)
     out = torch.empty_like(x)
     # number of leading qubits left to a second pass (see "Cache blocking" above)
     high = nqubits - LOW_QUBITS if nqubits >= BLOCKED_QUBITS else 0
+    assert high == 0 or 2**LOW_QUBITS >= block  # the second pass permutes whole blocks
     for first, stop, high_pass in ((high, nqubits, False), (0, high, True)):
         if first == stop:  # single pass: there is no second one
             continue
-        _apply_kernel[(x.numel() // BLOCK,)](
+        _apply_kernel[(x.numel() // block,)](
             torch.view_as_real(x),  # split real and imaginary parts with a separate index
             torch.view_as_real(out),
             torch.view_as_real(diag) if noise else diag,
@@ -380,8 +401,8 @@ def _apply(
             COMPLEX=is_complex,
             NOISE=noise,
             WIDE=nqubits >= WIDE_QUBITS,
-            BLOCK=BLOCK,
-            num_warps=8,  # BLOCK/32 since 32 threads in a warp
+            BLOCK=block,
+            num_warps=_warps(block),
         )
     return out
 
@@ -430,7 +451,7 @@ class FusedRydbergHamiltonian(RydbergHamiltonian):
         on `device`. The first call for a CUDA device compiles and runs a test kernel
         on it (see `_kernels_work`).
         """
-        if triton is None or device.type != "cuda" or nqubits < MIN_QUBITS:
+        if triton is None or device.type != "cuda" or nqubits < 1:
             return False
         index = device.index if device.index is not None else torch.cuda.current_device()
         return _kernels_work(torch.device("cuda", index))
