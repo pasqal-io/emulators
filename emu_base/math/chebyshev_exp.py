@@ -3,6 +3,9 @@ from typing import Callable
 
 import torch
 
+# step(cur, prev, acc, coef) of `chebyshev_exp`, see there.
+ChebyshevStep = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None]
+
 
 def exp_chebyshev_coefficients(
     alpha: float, tolerance: float, rho: float = 1.0
@@ -84,6 +87,7 @@ def chebyshev_exp(
     phase: complex,
     tolerance: float,
     rho: float = 1.0,
+    step: ChebyshevStep | None = None,
 ) -> torch.Tensor:
     """
     Computes phase·exp(-iαA)v by its Chebyshev series, where op(x) = 2Ax and the
@@ -95,6 +99,14 @@ def chebyshev_exp(
     Crouzeix–Palencia theorem ‖p(A)‖ ≤ (1+√2)·sup over the numerical range of |p|.
 
     Calls `op` K times, K + 1 being the number of coefficients. `v` is not modified.
+
+    `step`, if given, does a term of the recurrence in place, e.g. in a single GPU
+    kernel: step(cur, prev, acc, coef) must set prev ← op(cur) - prev and then
+    acc ← acc + coef·prev with the new prev, leaving cur as it is. coef is a
+    one-element tensor of the dtype and on the device of acc, and the three vectors
+    are contiguous and do not overlap. `op` is then called twice (for T₁, and for T₂,
+    whose prev is `v`) and `step` K - 2 times, on vectors allocated here, and one
+    vector fewer is alive at a time.
 
     Unlike the power series of exp, this is numerically stable since |Tₖ(x)| ≤ 1 on
     [-1, 1]. The number of iterations is ~alpha, which is good since Tₖ(x) has the
@@ -110,11 +122,17 @@ def chebyshev_exp(
     cur.mul_(0.5)  # T₁ = Av
     acc.add_(cur, alpha=coefs[1])
     prev = v
-    for coef in coefs[2:]:
-        # op = 2A to avoid a scalar multiplication here.
-        # Saves a kernel launch when using a fused gpu kernel.
-        out = op(cur)
-        out.sub_(prev)  # Tₖ = 2ATₖ₋₁ - Tₖ₋₂
-        acc.add_(out, alpha=coef)
+    if step is not None:
+        coefs_on_device = torch.tensor(coefs, dtype=acc.dtype, device=acc.device)
+    for k, coef in enumerate(coefs[2:], start=2):
+        if step is None or prev is v:  # v must not be overwritten
+            # op = 2A to avoid a scalar multiplication here.
+            # Saves a kernel launch when using a fused gpu kernel.
+            out = op(cur)
+            out.sub_(prev)  # Tₖ = 2ATₖ₋₁ - Tₖ₋₂
+            acc.add_(out, alpha=coef)
+        else:
+            step(cur, prev, acc, coefs_on_device[k : k + 1])  # Tₖ over Tₖ₋₂
+            out = prev
         prev, cur = cur, out
     return acc

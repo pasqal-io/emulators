@@ -10,7 +10,7 @@ from test.utils_testing import (
 from emu_sv.state_vector import StateVector
 from emu_sv.hamiltonians import FusedRydbergHamiltonian, RydbergHamiltonian
 from emu_sv.hamiltonians import fused_rydberg_hamiltonian as fused
-from emu_sv.time_evolution import EvolveStateVector, Lanczos
+from emu_sv.time_evolution import Chebyshev, EvolveStateVector, Lanczos
 from emu_base.math.krylov_exp import DEFAULT_MAX_KRYLOV_DIM
 
 dtype = torch.complex128
@@ -344,8 +344,8 @@ def test_fused_kernel_matches_torch(
     low_qubits: int | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    module = "emu_sv.hamiltonians.fused_rydberg_hamiltonian"
     if low_qubits is not None:
-        module = "emu_sv.hamiltonians.fused_rydberg_hamiltonian"
         monkeypatch.setattr(f"{module}.LOW_QUBITS", low_qubits)
         monkeypatch.setattr(f"{module}.BLOCKED_QUBITS", N)
     torch.manual_seed(1337)
@@ -393,10 +393,34 @@ def test_fused_kernel_matches_torch(
     assert torch.allclose(shifted * state, reference - shift * state, atol=1e-12)
     assert torch.allclose(fused_strided, -0.3j * reference_strided, atol=1e-12)
 
+    # the in-place step of the Chebyshev recurrence, in both orders of the passes
+    assert reference_ham.make_chebyshev_step(-0.3j) is None
+    step = ham.make_chebyshev_step(-0.3j)
+    assert step is not None
+    coefs = torch.randn(3, dtype=dtype, device="cuda")
+    for high_bits_first in [True, False]:
+        monkeypatch.setattr(f"{module}.HIGH_BITS_FIRST", high_bits_first)
+        prev = torch.randn(2**N, dtype=dtype, device="cuda")
+        acc = torch.randn(2**N, dtype=dtype, device="cuda")
+        expected_prev = -0.3j * reference - prev
+        expected_acc = acc + coefs[1] * expected_prev
+        state_copy = state.clone()
+        step(state, prev, acc, coefs[1:2])
+        assert torch.equal(state, state_copy)
+        assert torch.allclose(prev, expected_prev, atol=1e-12)
+        assert torch.allclose(acc, expected_acc, atol=1e-12)
+    with pytest.raises(AssertionError):  # cannot write a strided vector in place
+        step(state, strided, acc, coefs[1:2])
+    # and through the exponentiation: alpha ~ 30, so most terms are done by the step
+    evolved = Chebyshev()(ham, 3.0, state, 1e-10)
+    reference_evolved = Chebyshev()(reference_ham, 3.0, state, 1e-10)
+    assert torch.allclose(evolved, reference_evolved, atol=1e-10)
+
     # the kernel is not differentiable: autograd falls back to torch
     ham_grad = FusedRydbergHamiltonian(
         **{**params, "omegas": omegas.clone().requires_grad_()}
     )
     assert not ham_grad._use_kernel(state.requires_grad)
+    assert ham_grad.make_chebyshev_step(-0.3j) is None
     with torch.no_grad():
         assert ham_grad._use_kernel(state.requires_grad)

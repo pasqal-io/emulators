@@ -230,7 +230,8 @@ class Chebyshev(Exponentiation):
     Chebyshev expansion of exp(-i dt H), see `chebyshev_exp`, for a
     `RydbergHamiltonian` — Hermitian, or with Lindblad jump noise H = H₀ - iΓ as in
     the Monte Carlo stepper. Keeps three vectors in addition to the in- and output,
-    whatever the step size.
+    whatever the step size, or two when the Hamiltonian has a recurrence step
+    (`make_chebyshev_step`, the fused kernel of `FusedRydbergHamiltonian`).
 
     The numerical range of H lies in the rectangle [lower, upper] × i[im_lo, im_up]
     of `spectral_bounds`; `bernstein_frame` maps it into the Bernstein ellipse E_ρ.
@@ -266,11 +267,13 @@ class Chebyshev(Exponentiation):
             math.ceil(abs(alpha) / CHEBYSHEV_MAX_ALPHA),
             math.ceil(abs(alpha) * math.log(rho) / CHEBYSHEV_MAX_LOG_GROWTH),
         )
-        op = ham.shifted(shift, d).make_op(2 / radius)
+        shifted = ham.shifted(shift, d)
         del d
+        op = shifted.make_op(2 / radius)
+        step = shifted.make_chebyshev_step(2 / radius)
         phase = cmath.exp(-1j * dt * shift / substeps)
         tolerance = tolerance / substeps
         res = state
         for _ in range(substeps):
-            res = chebyshev_exp(op, res, alpha / substeps, phase, tolerance, rho)
+            res = chebyshev_exp(op, res, alpha / substeps, phase, tolerance, rho, step)
         return res

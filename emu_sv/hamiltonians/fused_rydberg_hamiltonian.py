@@ -44,6 +44,15 @@ found in the cache the other h times.
 
 Per basis state, this moves 40 + 48 bytes through DRAM (x, real diagonal and out;
 then x and out twice), where a single pass moves 40 + 16 for each bit out of reach.
+
+Chebyshev recurrence:
+
+`chebyshev_exp` computes each term as out = op(cur) - prev, acc += coef·out. As
+torch operations after the kernel, the subtraction and the sum each move another 48
+bytes per basis state. `_apply_kernel` can do both itself (`_recurrence_step`): it
+writes the new term over prev, which each thread reads before it writes, and the
+pass that runs last also updates acc. The two passes can then run in either order
+(`HIGH_BITS_FIRST`), since the diagonal is no longer needed to initialise out.
 """
 
 import functools
@@ -51,6 +60,7 @@ import logging
 from typing import Callable
 
 import torch
+from emu_base.math.chebyshev_exp import ChebyshevStep
 from emu_sv.hamiltonians.rydberg_hamiltonian import RydbergHamiltonian
 
 try:
@@ -74,6 +84,11 @@ WIDE_QUBITS = 30
 # LOW_QUBITS must be at least log2(MAX_BLOCK), so that the second pass permutes blocks.
 LOW_QUBITS = 19
 BLOCKED_QUBITS = 23
+# Whether the Chebyshev recurrence step (see the module docstring) runs the pass of
+# the leading bits first. The pass that runs last also updates the accumulator, which
+# is extra DRAM traffic; the pass of the low bits is bound by the latency of its loads
+# rather than by DRAM bandwidth, so it has room for that traffic.
+HIGH_BITS_FIRST = True
 
 
 def _block(nqubits: int) -> int:
@@ -94,7 +109,7 @@ def _warps(block: int) -> int:
     return max(1, block // 32)
 
 
-if triton is not None:
+if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
 
     # Triton kernels cannot be type-annotated in a way mypy understands.
     @triton.jit
@@ -181,25 +196,36 @@ if triton is not None:
         diag_ptr,
         tab_ptr,
         s_ptr,
+        acc_ptr,
+        c_ptr,
         NQUBITS: tl.constexpr,
         FIRST: tl.constexpr,
         STOP: tl.constexpr,
-        HIGH_PASS: tl.constexpr,
+        COLUMNS: tl.constexpr,
+        DIAG: tl.constexpr,
+        PREV: tl.constexpr,
+        ACC: tl.constexpr,
         COMPLEX: tl.constexpr,
         NOISE: tl.constexpr,
         WIDE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """
-        out = s·(H x), with the complex scalar s read from s_ptr (float64 pair).
+        One pass of out = s·(H x), with the complex scalar s read from s_ptr (float64
+        pair), or of the Chebyshev recurrence out = s·(H x) - out, acc += c·out.
 
-        Only the single-qubit terms of the qubits FIRST ≤ n < STOP are applied (n = 0
-        is the leading bit), so that H can be applied in two passes, see "Cache
-        blocking" in the module docstring:
-        - without HIGH_PASS: out = s·(diag + those terms) x. With FIRST = 0 and
-          STOP = NQUBITS, that is all of H in a single pass;
-        - with HIGH_PASS (FIRST = 0): out += s·(those terms) x, with the blocks
-          visited in the order of `_high_pass_offsets`.
+        A pass computes r = s·(H' x), H' being the single-qubit terms of the qubits
+        FIRST ≤ n < STOP (n = 0 is the leading bit), plus the diagonal with DIAG. The
+        passes of a call must cover each qubit and the diagonal once: a single one
+        with FIRST = 0 and STOP = NQUBITS, or two, see "Cache blocking" in the module
+        docstring. With COLUMNS = h > 0, the blocks are visited in the order of
+        `_high_pass_offsets` for the h leading bits. Then:
+        - PREV = 0: out = r (first pass of out = s·(H x));
+        - PREV = 1: out += r (later pass);
+        - PREV = -1: out = r - out (first pass of the recurrence, out holding the
+          term before the previous one);
+        - ACC: also acc += c·out with the new out (last pass of the recurrence), c
+          being read from c_ptr like s. acc_ptr and c_ptr are not read otherwise.
 
         Complex tensors are passed as interleaved float64
         (i.e. of shape (...,2) where the last index represents real and imag part)
@@ -214,17 +240,21 @@ if triton is not None:
             diag_ptr: pointer to the diagonal of the hamiltonian
             tab_ptr: pointer to a tensor packing the hamiltonian parameters
             s_ptr: pointer to the number s from the formula above
+            acc_ptr: pointer to the accumulator of the recurrence
+            c_ptr: pointer to the number c from the formula above
         """
         pair = tl.arange(0, 2)  # for indexing real and imaginary parts
 
-        if HIGH_PASS:  # the diagonal was applied by the other pass
-            # the indices of out this program will operate on
-            offs = _high_pass_offsets(NQUBITS, STOP, WIDE, BLOCK)
+        # the indices of out this program operates on
+        if COLUMNS > 0:
+            offs = _high_pass_offsets(NQUBITS, COLUMNS, WIDE, BLOCK)
+        else:
+            offs = _offsets(BLOCK, WIDE)
+
+        if not DIAG:  # the diagonal is applied by the other pass
             hr = tl.zeros([BLOCK], dtype=tl.float64)
             hi = tl.zeros([BLOCK], dtype=tl.float64)
         else:
-            offs = _offsets(BLOCK, WIDE)  # the indices of out this program operates on
-
             # load the size BLOCK subvector of the state needed by this program for
             # applying the diagonal of H. The real and imaginary parts are loaded
             # separately by loading as a tensor of pairs, and then splitting on the
@@ -279,11 +309,24 @@ if triton is not None:
         out_offs = out_ptr + 2 * offs[:, None] + pair[None, :]
         res_r = s_r * hr - s_i * hi
         res_i = s_r * hi + s_i * hr
-        if HIGH_PASS:  # add to the result of the other pass
+        if PREV != 0:  # combine with what out holds
             out_r, out_i = tl.split(tl.load(out_offs))
-            res_r += out_r
-            res_i += out_i
+            if PREV > 0:  # the result of the other pass
+                res_r += out_r
+                res_i += out_i
+            else:  # the term before the previous one of the recurrence
+                res_r -= out_r
+                res_i -= out_i
         tl.store(out_offs, tl.join(res_r, res_i))
+
+        if ACC:  # acc += c·out
+            c_r = tl.load(c_ptr)
+            c_i = tl.load(c_ptr + 1)
+            acc_offs = acc_ptr + 2 * offs[:, None] + pair[None, :]
+            acc_r, acc_i = tl.split(tl.load(acc_offs))
+            acc_r += c_r * res_r - c_i * res_i
+            acc_i += c_r * res_i + c_i * res_r
+            tl.store(acc_offs, tl.join(acc_r, acc_i))
 
     @triton.jit
     def _add_kernel(x_ptr, y_ptr, out_ptr, BLOCK: tl.constexpr):  # type: ignore[no-untyped-def]
@@ -374,37 +417,90 @@ def _apply(
     diagonal; `_apply` reads f0 and f1. Without `is_complex` (no phase, no noise),
     f0 = f1 = Ωₙ/2 is real and only index 8n+4 is read.
     """
+    x = x.contiguous()
+    out = torch.empty_like(x)
+    _run_passes(x, out, diag, table, factor, is_complex)
+    return out
+
+
+def _recurrence_step(
+    cur: torch.Tensor,
+    prev: torch.Tensor,
+    acc: torch.Tensor,
+    coef: torch.Tensor,
+    diag: torch.Tensor,
+    table: torch.Tensor,
+    factor: torch.Tensor,
+    is_complex: bool,
+) -> None:
+    """
+    One term of the Chebyshev recurrence, in place (see `chebyshev_exp`):
+    prev ← factor·(H cur) - prev, then acc ← acc + coef·prev with the new prev.
+    `diag`, `table` and `factor` are as in `_apply`, and `coef` is a one-element
+    complex128 tensor like `factor`. `cur`, `prev` and `acc` must not overlap.
+    """
+    # written in place, so a contiguous copy would not do
+    assert cur.is_contiguous() and prev.is_contiguous() and acc.is_contiguous()
+    assert cur.shape == prev.shape == acc.shape
+    _run_passes(cur, prev, diag, table, factor, is_complex, acc, coef)
+
+
+def _run_passes(
+    x: torch.Tensor,
+    out: torch.Tensor,
+    diag: torch.Tensor,
+    table: torch.Tensor,
+    factor: torch.Tensor,
+    is_complex: bool,
+    acc: torch.Tensor | None = None,
+    coef: torch.Tensor | None = None,
+) -> None:
+    """
+    Launch the pass(es) of `_apply_kernel`: out = factor·(H x) without `acc`, and
+    the recurrence step out ← factor·(H x) - out, acc ← acc + coef·out with it.
+    """
     assert len(x.shape) == 1
     assert x.shape == diag.shape
-    x = x.contiguous()
     nqubits = x.numel().bit_length() - 1
     assert table.shape[0] // 8 == nqubits
     noise = diag.is_complex()
     block = _block(nqubits)
-    out = torch.empty_like(x)
-    # number of leading qubits left to a second pass (see "Cache blocking" above)
-    high = nqubits - LOW_QUBITS if nqubits >= BLOCKED_QUBITS else 0
-    assert high == 0 or 2**LOW_QUBITS >= block  # the second pass permutes whole blocks
-    for first, stop, high_pass in ((high, nqubits, False), (0, high, True)):
-        if first == stop:  # single pass: there is no second one
-            continue
+    recurrence = acc is not None
+    assert recurrence == (coef is not None)
+    # number of leading qubits left to a pass of their own (see "Cache blocking" above)
+    high = max(0, nqubits - LOW_QUBITS) if nqubits >= BLOCKED_QUBITS else 0
+    assert high == 0 or 2**LOW_QUBITS >= block  # that pass permutes whole blocks
+    # (first qubit, stop qubit, leading bits of the column order, with the diagonal)
+    passes = [(high, nqubits, 0, True)]
+    if high > 0:
+        passes.insert(0 if recurrence and HIGH_BITS_FIRST else 1, (0, high, high, False))
+    out_view = torch.view_as_real(out)
+    factor_view = torch.view_as_real(factor)
+    # placeholders without the recurrence: the kernel does not read them
+    acc_view = torch.view_as_real(acc) if acc is not None else out_view
+    coef_view = torch.view_as_real(coef) if coef is not None else factor_view
+    for index, (first, stop, columns, with_diag) in enumerate(passes):
         _apply_kernel[(x.numel() // block,)](
             torch.view_as_real(x),  # split real and imaginary parts with a separate index
-            torch.view_as_real(out),
+            out_view,
             torch.view_as_real(diag) if noise else diag,
             table,
-            torch.view_as_real(factor),
+            factor_view,
+            acc_view,
+            coef_view,
             NQUBITS=nqubits,
             FIRST=first,
             STOP=stop,
-            HIGH_PASS=high_pass,
+            COLUMNS=columns,
+            DIAG=with_diag,
+            PREV=1 if index > 0 else (-1 if recurrence else 0),
+            ACC=recurrence and index == len(passes) - 1,
             COMPLEX=is_complex,
             NOISE=noise,
             WIDE=nqubits >= WIDE_QUBITS,
             BLOCK=block,
             num_warps=_warps(block),
         )
-    return out
 
 
 class FusedRydbergHamiltonian(RydbergHamiltonian):
@@ -519,6 +615,23 @@ class FusedRydbergHamiltonian(RydbergHamiltonian):
         )
         is_complex = self.complex
         return lambda x: _apply(x, diag, table, factor_on_device, is_complex)
+
+    def make_chebyshev_step(self, factor: complex) -> ChebyshevStep | None:
+        """
+        The in-place recurrence step of `chebyshev_exp` for the operator
+        `make_op(factor)`, done by the fused kernel (see `_recurrence_step`). None
+        when `make_op` would not use the kernel, under the same conditions of use.
+        """
+        if not self._use_kernel():
+            return None
+        diag, table, _ = self._kernel_args()
+        factor_on_device = torch.tensor(
+            [factor], dtype=torch.complex128, device=self.interaction_diag.device
+        )
+        is_complex = self.complex
+        return lambda cur, prev, acc, coef: _recurrence_step(
+            cur, prev, acc, coef, diag, table, factor_on_device, is_complex
+        )
 
     def __mul__(self, vec: torch.Tensor) -> torch.Tensor:
         """H*|ψ❭, with the fused kernel unless autograd needs to record through H."""
