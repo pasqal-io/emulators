@@ -24,7 +24,7 @@ classifiers=[
 ]
 dynamic = ["version"]
 dependencies = [
-  "emu-base==2.11.2"]
+  "emu-base==2.11.3"]
 
 [project.urls]
 Documentation = "https://pasqal-io.github.io/emulators/"
