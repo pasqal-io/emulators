@@ -326,10 +326,22 @@ def test_kernel_probe_failure_falls_back() -> None:
 )
 @pytest.mark.usefixtures("restore_rng_state")
 @pytest.mark.parametrize(
-    "N, with_phase, with_noise",
-    [(n, p, nz) for n in [8, 11] for p in [False, True] for nz in [False, True]],
+    "N, with_phase, with_noise, low_qubits",
+    [(n, p, nz, None) for n in [8, 11] for p in [False, True] for nz in [False, True]]
+    # cache-blocked: the leading 11 - low_qubits qubits are applied in a second pass
+    + [(11, p, nz, low) for p, nz, low in [(False, False, 8), (True, True, 9)]],
 )
-def test_fused_kernel_matches_torch(N: int, with_phase: bool, with_noise: bool) -> None:
+def test_fused_kernel_matches_torch(
+    N: int,
+    with_phase: bool,
+    with_noise: bool,
+    low_qubits: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if low_qubits is not None:
+        module = "emu_sv.hamiltonians.fused_rydberg_hamiltonian"
+        monkeypatch.setattr(f"{module}.LOW_QUBITS", low_qubits)
+        monkeypatch.setattr(f"{module}.BLOCKED_QUBITS", N)
     torch.manual_seed(1337)
     noise = (
         torch.tensor([[-0.1j, 0.2 + 0.1j], [0.3j, -0.4j]], dtype=dtype)

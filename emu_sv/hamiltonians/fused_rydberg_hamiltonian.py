@@ -24,6 +24,26 @@ program and you write each program using broadcast semantics on a vector.
 You launch a kernel as `kernel[(n_blocks_to_use,)]` and then get the program id at
 runtime using `tl.program_id`. From this you can compute what subset of the data
 that program needs to operate on.
+
+Cache blocking:
+
+The kernel is bound by memory bandwidth, and x[k ^ bit_n] is only cheap when it is
+still in the L2 cache of the GPU. Programs run roughly in the order of their id, so
+when program p handles block p of the state, the cache holds a window of the state
+around k, and the neighbours of the `LOW_QUBITS` lowest bits are in it. Those of the
+higher bits are not, and each of them costs a full read of the state from DRAM.
+
+From `BLOCKED_QUBITS` qubits, H is therefore applied in two passes. The first one
+does the diagonal and the low bits, in the order above. The second one adds the
+terms of the h = N - LOW_QUBITS leading qubits, and visits the blocks in a different
+order (`_high_pass_offsets`): seeing the state as a matrix with a row for each value
+of the h leading bits, it goes column by column instead of row by row. The 2^h
+blocks of a column are each other's neighbours for all h leading bits, and they are
+handled by 2^h consecutive programs, so each of them is read from DRAM once and
+found in the cache the other h times.
+
+Per basis state, this moves 40 + 48 bytes through DRAM (x, real diagonal and out;
+then x and out twice), where a single pass moves 40 + 16 for each bit out of reach.
 """
 
 import functools
@@ -45,6 +65,15 @@ MIN_QUBITS = 8
 # From this many qubits, offsets into the interleaved (re, im) float64 view
 # no longer fit in 32 bits.
 WIDE_QUBITS = 30
+# Cache blocking (see the module docstring). Both are fitted to the 40 MB L2 cache of
+# an A100, on which a single pass on 24 qubits misses the cache for bits 19 to 23 and
+# partly for bit 18, less with fewer qubits since each miss also fills the cache:
+# - the first pass does the bits below LOW_QUBITS (neighbours at most 4 MB away);
+# - two passes are used from BLOCKED_QUBITS qubits, i.e. when a single pass would
+#   miss on more than the 3 bits that the second pass costs.
+# LOW_QUBITS must be at least log2(BLOCK), so that the second pass permutes blocks.
+LOW_QUBITS = 19
+BLOCKED_QUBITS = 23
 
 
 if triton is not None:
@@ -61,6 +90,28 @@ if triton is not None:
         if WIDE:
             pid = pid.to(tl.int64)  # this triggers if n_qubits >= WIDE_QUBITS
         return pid * BLOCK + tl.arange(0, BLOCK)  # blockIdx.x * blockDim.x + threadIdx.x
+
+    @triton.jit
+    def _high_pass_offsets(  # type: ignore[no-untyped-def]
+        NQUBITS: tl.constexpr, HIGH: tl.constexpr, WIDE: tl.constexpr, BLOCK: tl.constexpr
+    ):
+        """
+        As `_offsets`, for the second pass of the cache-blocked `_apply_kernel`: the
+        HIGH low bits of the program id become the HIGH leading bits of the index, so
+        that 2^HIGH consecutive programs handle the blocks that only differ in those
+        bits. E.g. for HIGH = 2, with the state drawn as 4 rows of C blocks:
+
+            program id:   0   4   8  ...        instead of     0    1    2  ...
+                          1   5   9  ...        (`_offsets`)   C   C+1  C+2 ...
+                          2   6  10  ...                      2C  2C+1 2C+2 ...
+                          3   7  11  ...                      3C  3C+1 3C+2 ...
+        """
+        pid = tl.program_id(0)
+        if WIDE:
+            pid = pid.to(tl.int64)
+        row = pid & ((1 << HIGH) - 1)  # value of the HIGH leading bits
+        column = pid >> HIGH  # block within the row
+        return row * (1 << (NQUBITS - HIGH)) + column * BLOCK + tl.arange(0, BLOCK)
 
     @triton.jit
     def _diagonal_kernel(  # type: ignore[no-untyped-def]
@@ -113,6 +164,9 @@ if triton is not None:
         tab_ptr,
         s_ptr,
         NQUBITS: tl.constexpr,
+        FIRST: tl.constexpr,
+        STOP: tl.constexpr,
+        HIGH_PASS: tl.constexpr,
         COMPLEX: tl.constexpr,
         NOISE: tl.constexpr,
         WIDE: tl.constexpr,
@@ -120,6 +174,14 @@ if triton is not None:
     ):
         """
         out = s·(H x), with the complex scalar s read from s_ptr (float64 pair).
+
+        Only the single-qubit terms of the qubits FIRST ≤ n < STOP are applied (n = 0
+        is the leading bit), so that H can be applied in two passes, see "Cache
+        blocking" in the module docstring:
+        - without HIGH_PASS: out = s·(diag + those terms) x. With FIRST = 0 and
+          STOP = NQUBITS, that is all of H in a single pass;
+        - with HIGH_PASS (FIRST = 0): out += s·(those terms) x, with the blocks
+          visited in the order of `_high_pass_offsets`.
 
         Complex tensors are passed as interleaved float64
         (i.e. of shape (...,2) where the last index represents real and imag part)
@@ -135,28 +197,36 @@ if triton is not None:
             tab_ptr: pointer to a tensor packing the hamiltonian parameters
             s_ptr: pointer to the number s from the formula above
         """
-        offs = _offsets(BLOCK, WIDE)  # the indices of out this program will operate on
         pair = tl.arange(0, 2)  # for indexing real and imaginary parts
 
-        # load the size BLOCK subvector of the state needed by this program for applying
-        # the diagonal of H. The real and imaginary parts are loaded separately
-        # by loading as a tensor of pairs, and then splitting on the final index.
-        xr, xi = tl.split(tl.load(x_ptr + 2 * offs[:, None] + pair[None, :]))
+        if HIGH_PASS:  # the diagonal was applied by the other pass
+            # the indices of out this program will operate on
+            offs = _high_pass_offsets(NQUBITS, STOP, WIDE, BLOCK)
+            hr = tl.zeros([BLOCK], dtype=tl.float64)
+            hi = tl.zeros([BLOCK], dtype=tl.float64)
+        else:
+            offs = _offsets(BLOCK, WIDE)  # the indices of out this program operates on
 
-        # apply the diagonal to x, store in a register h
-        if NOISE:  # diagonal is imaginary, so handle both real and imag parts
-            dr, di = tl.split(tl.load(diag_ptr + 2 * offs[:, None] + pair[None, :]))
-            hr = dr * xr - di * xi
-            hi = dr * xi + di * xr
-        else:  # diag is real. The branch is chosen at compile time by the jit compiler
-            d = tl.load(diag_ptr + offs)
-            hr = d * xr
-            hi = d * xi
+            # load the size BLOCK subvector of the state needed by this program for
+            # applying the diagonal of H. The real and imaginary parts are loaded
+            # separately by loading as a tensor of pairs, and then splitting on the
+            # final index.
+            xr, xi = tl.split(tl.load(x_ptr + 2 * offs[:, None] + pair[None, :]))
+
+            # apply the diagonal to x, store in a register h
+            if NOISE:  # diagonal is imaginary, so handle both real and imag parts
+                dr, di = tl.split(tl.load(diag_ptr + 2 * offs[:, None] + pair[None, :]))
+                hr = dr * xr - di * xi
+                hi = dr * xi + di * xr
+            else:  # diag is real. The branch is chosen at compile time by the jit
+                d = tl.load(diag_ptr + offs)
+                hr = d * xr
+                hi = d * xi
 
         # this does all the index_add_ operations from RydbergHamiltonian.__mul__
         # the loop is executed on the device, leading to speedup
         # for qubit n, it applies the corresponding single-qubit term in H
-        for n in tl.static_range(NQUBITS):
+        for n in tl.static_range(FIRST, STOP):
             # x[j] ends up in out[offs] under the action of the n-th term
             mask = 1 << (NQUBITS - 1 - n)
             j = offs ^ mask
@@ -188,10 +258,14 @@ if triton is not None:
         s_i = tl.load(s_ptr + 1)
 
         # scale the register h with s, and store in out
-        tl.store(
-            out_ptr + 2 * offs[:, None] + pair[None, :],
-            tl.join(s_r * hr - s_i * hi, s_r * hi + s_i * hr),
-        )
+        out_offs = out_ptr + 2 * offs[:, None] + pair[None, :]
+        res_r = s_r * hr - s_i * hi
+        res_i = s_r * hi + s_i * hr
+        if HIGH_PASS:  # add to the result of the other pass
+            out_r, out_i = tl.split(tl.load(out_offs))
+            res_r += out_r
+            res_i += out_i
+        tl.store(out_offs, tl.join(res_r, res_i))
 
     @triton.jit
     def _add_kernel(x_ptr, y_ptr, out_ptr, BLOCK: tl.constexpr):  # type: ignore[no-untyped-def]
@@ -288,19 +362,27 @@ def _apply(
     assert table.shape[0] // 8 == nqubits
     noise = diag.is_complex()
     out = torch.empty_like(x)
-    _apply_kernel[(x.numel() // BLOCK,)](
-        torch.view_as_real(x),  # split the real and imaginary parts with a separate index
-        torch.view_as_real(out),
-        torch.view_as_real(diag) if noise else diag,
-        table,
-        torch.view_as_real(factor),
-        NQUBITS=nqubits,
-        COMPLEX=is_complex,
-        NOISE=noise,
-        WIDE=nqubits >= WIDE_QUBITS,
-        BLOCK=BLOCK,
-        num_warps=8,  # BLOCK/32 since 32 threads in a warp
-    )
+    # number of leading qubits left to a second pass (see "Cache blocking" above)
+    high = nqubits - LOW_QUBITS if nqubits >= BLOCKED_QUBITS else 0
+    for first, stop, high_pass in ((high, nqubits, False), (0, high, True)):
+        if first == stop:  # single pass: there is no second one
+            continue
+        _apply_kernel[(x.numel() // BLOCK,)](
+            torch.view_as_real(x),  # split real and imaginary parts with a separate index
+            torch.view_as_real(out),
+            torch.view_as_real(diag) if noise else diag,
+            table,
+            torch.view_as_real(factor),
+            NQUBITS=nqubits,
+            FIRST=first,
+            STOP=stop,
+            HIGH_PASS=high_pass,
+            COMPLEX=is_complex,
+            NOISE=noise,
+            WIDE=nqubits >= WIDE_QUBITS,
+            BLOCK=BLOCK,
+            num_warps=8,  # BLOCK/32 since 32 threads in a warp
+        )
     return out
 
 
