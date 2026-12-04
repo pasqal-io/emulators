@@ -30,12 +30,12 @@ Cache blocking:
 The kernel is bound by memory bandwidth, and x[k ^ bit_n] is only cheap when it is
 still in the L2 cache of the GPU. Programs run roughly in the order of their id, so
 when program p handles block p of the state, the cache holds a window of the state
-around k, and the neighbours of the `LOW_QUBITS` lowest bits are in it. Those of the
-higher bits are not, and each of them costs a full read of the state from DRAM.
+around k, and the neighbours of the lowest bits are in it. Those of the higher bits
+are not, and each of them costs a full read of the state from DRAM.
 
-From `BLOCKED_QUBITS` qubits, H is therefore applied in two passes. The first one
-does the diagonal and the low bits, in the order above. The second one adds the
-terms of the h = N - LOW_QUBITS leading qubits, and visits the blocks in a different
+For large states, H is therefore applied in two passes. The first one does the
+diagonal and the low bits, in the order above. The second one adds the terms of the
+h leading qubits (`_high_qubits`), and visits the blocks in a different
 order (`_high_pass_offsets`): seeing the state as a matrix with a row for each value
 of the h leading bits, it goes column by column instead of row by row. The 2^h
 blocks of a column are each other's neighbours for all h leading bits, and they are
@@ -51,8 +51,11 @@ Chebyshev recurrence:
 torch operations after the kernel, the subtraction and the sum each move another 48
 bytes per basis state. `_apply_kernel` can do both itself (`_recurrence_step`): it
 writes the new term over prev, which each thread reads before it writes, and the
-pass that runs last also updates acc. The two passes can then run in either order
-(`HIGH_BITS_FIRST`), since the diagonal is no longer needed to initialise out.
+pass that runs last also updates acc. That is the pass of the low bits, the one
+of the leading bits running first here: the accumulator is extra DRAM traffic, and
+the pass of the low bits has room for it, being bound by the latency of its loads
+rather than by DRAM bandwidth (on an A100, this order is as fast or faster for every
+split of 21 to 28 qubits).
 """
 
 import functools
@@ -75,20 +78,37 @@ MAX_BLOCK = 1024
 # From this many qubits, offsets into the interleaved (re, im) float64 view
 # no longer fit in 32 bits.
 WIDE_QUBITS = 30
-# Cache blocking (see the module docstring). Both are fitted to the 40 MB L2 cache of
-# an A100, on which a single pass on 24 qubits misses the cache for bits 19 to 23 and
-# partly for bit 18, less with fewer qubits since each miss also fills the cache:
-# - the first pass does the bits below LOW_QUBITS (neighbours at most 4 MB away);
-# - two passes are used from BLOCKED_QUBITS qubits, i.e. when a single pass would
-#   miss on more than the 3 bits that the second pass costs.
-# LOW_QUBITS must be at least log2(MAX_BLOCK), so that the second pass permutes blocks.
-LOW_QUBITS = 19
-BLOCKED_QUBITS = 23
-# Whether the Chebyshev recurrence step (see the module docstring) runs the pass of
-# the leading bits first. The pass that runs last also updates the accumulator, which
-# is extra DRAM traffic; the pass of the low bits is bound by the latency of its loads
-# rather than by DRAM bandwidth, so it has room for that traffic.
-HIGH_BITS_FIRST = True
+# Cache blocking (see the module docstring and `_high_qubits`), fitted to timings
+# on an A100 (40 MB L2 cache) of 21 to 28 qubits.
+# The pass of the leading bits finds the 2^h blocks of a column in the cache up to
+# h = 10; every size measured loses 13 to 17 % with 11.
+MAX_HIGH_QUBITS = 10
+# out = s·(H x): two passes from this many qubits, the second one with this many
+# leading bits. The pass of the low bits is bound by the latency of its loads, so it
+# gains from every bit moved out of it; 9 is best for 24, 26 and 28 qubits. With 23
+# qubits, the best split only gains 3 % on a single pass.
+APPLY_BLOCKED_QUBITS = 24
+APPLY_HIGH_QUBITS = 9
+# Chebyshev recurrence step: two passes from this many qubits, the pass of the low
+# bits doing this many. That pass also carries the accumulator there and is bound by
+# DRAM bandwidth, so that the best split follows the reach of the cache in the low
+# bits instead: 18 is within 1 % of the best for 24, 26 and 28 qubits, and gains 9 %
+# on a single pass with 23.
+STEP_BLOCKED_QUBITS = 23
+STEP_LOW_QUBITS = 18
+
+
+def _high_qubits(nqubits: int, recurrence: bool) -> int:
+    """
+    Number h of leading qubits left to a pass of their own (see "Cache blocking" in
+    the module docstring), for out = s·(H x) or for the Chebyshev recurrence step;
+    0 for a single pass. The other pass must cover whole blocks: N - h ≥ log2(block).
+    """
+    if recurrence:
+        if nqubits < STEP_BLOCKED_QUBITS:
+            return 0
+        return min(nqubits - STEP_LOW_QUBITS, MAX_HIGH_QUBITS)
+    return APPLY_HIGH_QUBITS if nqubits >= APPLY_BLOCKED_QUBITS else 0
 
 
 def _block(nqubits: int) -> int:
@@ -467,13 +487,13 @@ def _run_passes(
     block = _block(nqubits)
     recurrence = acc is not None
     assert recurrence == (coef is not None)
-    # number of leading qubits left to a pass of their own (see "Cache blocking" above)
-    high = max(0, nqubits - LOW_QUBITS) if nqubits >= BLOCKED_QUBITS else 0
-    assert high == 0 or 2**LOW_QUBITS >= block  # that pass permutes whole blocks
+    high = _high_qubits(nqubits, recurrence)
+    assert high == 0 or 2 ** (nqubits - high) >= block  # that pass permutes whole blocks
     # (first qubit, stop qubit, leading bits of the column order, with the diagonal)
     passes = [(high, nqubits, 0, True)]
     if high > 0:
-        passes.insert(0 if recurrence and HIGH_BITS_FIRST else 1, (0, high, high, False))
+        # the leading bits: after the diagonal for out = s·(H x), first for the recurrence
+        passes.insert(0 if recurrence else 1, (0, high, high, False))
     out_view = torch.view_as_real(out)
     factor_view = torch.view_as_real(factor)
     # placeholders without the recurrence: the kernel does not read them
