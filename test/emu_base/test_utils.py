@@ -1,4 +1,5 @@
 from collections import Counter
+from itertools import product
 import os
 import random
 from unittest.mock import call, patch
@@ -6,6 +7,8 @@ import torch
 import pytest
 from emu_base.utils import deallocate_tensor, get_max_rss_cpu, unix_like
 from emu_base.utils import readout_with_error, apply_measurement_errors
+from emu_mps import MPS
+from emu_sv import DensityMatrix, StateVector
 
 
 def test_deallocate_tensor_shape():
@@ -247,3 +250,38 @@ def test_get_max_rss_cpu_is_in_mb():
     physical_memory_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * 1e-6
 
     assert 200 < get_max_rss_cpu() < physical_memory_mb
+
+
+@pytest.mark.parametrize(
+    "state_type, eigenstates",
+    [
+        (StateVector, ("r", "g")),
+        (DensityMatrix, ("r", "g")),
+        (MPS, ("r", "g")),
+        (MPS, ("0", "1")),
+        (MPS, ("r", "g", "x")),
+    ],
+)
+def test_get_basis_state_from_index(state_type, eigenstates):
+    for basis_state in map("".join, product(eigenstates, repeat=3)):
+        state = state_type.from_state_amplitudes(
+            eigenstates=eigenstates, amplitudes={basis_state: 1.0}
+        )
+        if isinstance(state, MPS):
+            amplitudes = state.factors[0]
+            for factor in state.factors[1:]:
+                amplitudes = torch.tensordot(amplitudes, factor, dims=1)
+        elif isinstance(state, DensityMatrix):
+            amplitudes = state.data.diagonal()
+        else:
+            amplitudes = state.data
+        index = int(amplitudes.abs().argmax())  # position in the flattened state vector
+
+        assert state.get_basis_state_from_index(index) == basis_state
+
+
+def test_get_basis_state_from_index_xy():
+    # XY runs give MPS states in ("u", "d"), stored with u at index 0 and d at index 1
+    state = MPS.make(2, eigenstates=("u", "d"))
+    basis_states = [state.get_basis_state_from_index(i) for i in range(4)]
+    assert basis_states == ["uu", "ud", "du", "dd"]
