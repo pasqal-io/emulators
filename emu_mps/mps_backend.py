@@ -72,8 +72,7 @@ class MPSBackend(EmulatorBackend):
     ) -> Results:
         impl = create_impl(sequence_data, config)
         impl.init()  # This is separate from the constructor for testing purposes.
-        result = MPSBackend._run(impl)
-        return impl.permute_results(result, config.optimize_qubit_ordering)
+        return MPSBackend._run(impl)
 
     @staticmethod
     def _run(impl: MPSBackendImpl) -> Results:
@@ -83,4 +82,4 @@ class MPSBackend(EmulatorBackend):
         if impl.autosave_file.is_file():
             os.remove(impl.autosave_file)
 
-        return impl.results
+        return impl.permute_results(impl.results, impl.config.optimize_qubit_ordering)
