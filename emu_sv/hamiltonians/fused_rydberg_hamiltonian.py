@@ -247,6 +247,9 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
             out_ptr: pointer to the output vector
         """
         offs = _offsets(BLOCK, WIDE)  # indices of out this program works on
+        # in a block of states (R, 2ᴺ), the coefficients of this program's row: a
+        # program never straddles two rows, as BLOCK ≤ 2ᴺ (`_block`)
+        tab_ptr += (tl.program_id(0) // ((1 << NQUBITS) // BLOCK)) * (8 * NQUBITS)
 
         # load the corresponding interaction terms in registers
         dr = tl.load(interaction_ptr + offs)  # load the corresponding interaction terms
@@ -381,6 +384,9 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
             c_ptr: pointer to the scalar c
         """
         offs = _offsets(BLOCK, WIDE)  # the indices of out this program operates on
+        # in a block of states (R, 2ᴺ), the coefficients of this program's row: a
+        # program never straddles two rows, as BLOCK ≤ 2ᴺ (`_block`)
+        tab_ptr += (tl.program_id(0) // ((1 << NQUBITS) // BLOCK)) * (8 * NQUBITS)
 
         # apply the diagonal to the block of x of this program
         xr, xi = _load_complex(x_ptr, offs)
@@ -469,10 +475,10 @@ def _make_diagonal(
     Return the full diagonal of H for `_apply`: the real interaction part plus the
     per-qubit detuning (and noise) terms of `table`. Real, or complex128 with `noise`.
     """
-    nqubits = interaction_diag.numel().bit_length() - 1
+    nqubits = interaction_diag.shape[-1].bit_length() - 1
     block = _block(nqubits)
     out = torch.empty(
-        interaction_diag.numel(),
+        interaction_diag.shape,
         dtype=torch.complex128 if noise else torch.float64,
         device=interaction_diag.device,
     )
@@ -482,7 +488,7 @@ def _make_diagonal(
         torch.view_as_real(out) if noise else out,
         NQUBITS=nqubits,
         NOISE=noise,
-        WIDE=nqubits >= WIDE_QUBITS,
+        WIDE=interaction_diag.numel() >= 1 << WIDE_QUBITS,
         BLOCK=block,
         num_warps=_warps(block),
     )
@@ -502,7 +508,8 @@ def _apply(
     `factor` is a one-element complex128 tensor on the device of `x` (a tensor rather
     than a Python number, which Triton would pass as float32).
 
-    `table` is a 1D float64 tensor of length 8·N on the device of `x`, built by
+    `table` is a 1D float64 tensor of length 8·N (8·R·N for a block of R states
+    (R, 2ᴺ), row after row) on the device of `x`, built by
     `FusedRydbergHamiltonian._kernel_args`. It holds four complex coefficients per
     qubit n (n = 0 is the most significant bit of the basis index), each stored as
     (real, imaginary):
@@ -522,7 +529,10 @@ def _apply(
     """
     x = x.contiguous()
     out = torch.empty_like(x)
-    high = _high_qubits(_nqubits(x, diag, table), False)
+    nqubits = _nqubits(x, diag, table)
+    # a block of states always takes a single pass: `_high_pass_offsets` orders the
+    # programs of one state
+    high = _high_qubits(nqubits, False) if x.dim() == 1 else 0
     _low_pass(x, out, diag, table, factor, is_complex, first=high, out_sign=0)
     if high > 0:  # the leading bits, added to the result of the low pass
         _high_pass(x, out, table, factor, is_complex, high, out_sign=1)
@@ -547,7 +557,7 @@ def _recurrence_step(
     """
     # written in place, so a contiguous copy would not do
     assert cur.is_contiguous() and prev.is_contiguous() and acc.is_contiguous()
-    assert cur.shape == prev.shape == acc.shape
+    assert cur.shape == prev.shape == acc.shape and cur.dim() == 1
     high = _high_qubits(_nqubits(cur, diag, table), True)
     # the leading bits first, so that the low pass carries the accumulator (see
     # "Chebyshev recurrence" in the module docstring)
@@ -569,10 +579,9 @@ def _recurrence_step(
 
 def _nqubits(x: torch.Tensor, diag: torch.Tensor, table: torch.Tensor) -> int:
     """Number of qubits of the state `x`, checking that `diag` and `table` match."""
-    assert len(x.shape) == 1
     assert x.shape == diag.shape
-    nqubits = x.numel().bit_length() - 1
-    assert table.shape[0] // 8 == nqubits
+    nqubits = x.shape[-1].bit_length() - 1
+    assert table.shape[0] == 8 * nqubits * (x.numel() >> nqubits)
     return nqubits
 
 
@@ -592,7 +601,7 @@ def _low_pass(
     Launch `_low_pass_kernel`: the diagonal and the qubits first ≤ n < N, combined
     with out as set by `out_sign`; with `acc`, also acc ← acc + coef·out.
     """
-    nqubits = x.numel().bit_length() - 1
+    nqubits = x.shape[-1].bit_length() - 1
     block = _block(nqubits)
     noise = diag.is_complex()
     out_view = torch.view_as_real(out)
@@ -612,7 +621,7 @@ def _low_pass(
         ACC=acc is not None,
         COMPLEX=is_complex,
         NOISE=noise,
-        WIDE=nqubits >= WIDE_QUBITS,
+        WIDE=x.numel() >= 1 << WIDE_QUBITS,
         BLOCK=block,
         num_warps=_warps(block),
     )
@@ -727,11 +736,11 @@ class FusedRydbergHamiltonian(RydbergHamiltonian):
         `_kernel_buffer`, which is built on the device once per Hamiltonian.
         """
         if self._kernel_buffer is None:
-            d0 = torch.zeros(self.nqubits, dtype=torch.complex128)
             d1 = -self.deltas.detach().cpu().to(torch.complex128)
+            d0 = torch.zeros_like(d1)
             if self.complex:
                 omegas_c = self.omegas_c.detach().cpu()
-                f1, f0 = omegas_c[:, 0], omegas_c[:, 1]
+                f1, f0 = omegas_c[..., 0], omegas_c[..., 1]
             else:
                 f0 = f1 = self.omegas.detach().cpu().to(torch.complex128)
             if self.noise is not None:
@@ -739,7 +748,7 @@ class FusedRydbergHamiltonian(RydbergHamiltonian):
                 d0 += noise[0, 0]
                 d1 += noise[1, 1]
             one = torch.ones(1, dtype=torch.complex128)
-            buffer = torch.cat((torch.stack((d0, d1, f0, f1), dim=1).view(-1), one))
+            buffer = torch.cat((torch.stack((d0, d1, f0, f1), dim=-1).view(-1), one))
             self._kernel_buffer = buffer.to(self.interaction_diag.device)
         return torch.view_as_real(self._kernel_buffer[:-1]).reshape(-1)
 
@@ -766,9 +775,10 @@ class FusedRydbergHamiltonian(RydbergHamiltonian):
         """
         The in-place recurrence step of `chebyshev_exp` for the operator
         `make_op(factor)`, done by the fused kernel (see `_recurrence_step`). None
-        when `make_op` would not use the kernel, under the same conditions of use.
+        when `make_op` would not use the kernel, under the same conditions of use, and
+        for a block of states, whose rows may each have their own weight.
         """
-        if not self._use_kernel():
+        if not self._use_kernel() or self.omegas.dim() > 1:
             return None
         diag, table, _ = self._kernel_args()
         factor_on_device = torch.tensor(

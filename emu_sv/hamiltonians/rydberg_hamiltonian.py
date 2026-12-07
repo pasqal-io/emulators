@@ -77,7 +77,7 @@ class RydbergHamiltonian:
         noise: torch.Tensor | None,
         interaction_diag: torch.Tensor | None = None,
     ):
-        self.nqubits: int = len(omegas)
+        self.nqubits: int = omegas.shape[-1]
         self.omegas: torch.Tensor = omegas / 2.0
         self.deltas: torch.Tensor = deltas
         self.phis: torch.Tensor = phis
@@ -95,10 +95,10 @@ class RydbergHamiltonian:
         self.complex = bool(self.phis.any()) or noise is not None
         if self.complex:
             self.omegas_c = self.omegas * torch.exp(1.0j * self.phis)
-            self.omegas_c = torch.stack((self.omegas_c, self.omegas_c.conj()), dim=1)
+            self.omegas_c = torch.stack((self.omegas_c, self.omegas_c.conj()), dim=-1)
             if noise is not None:
-                self.omegas_c[:, 0] += noise[1, 0]
-                self.omegas_c[:, 1] += noise[0, 1]
+                self.omegas_c[..., 0] += noise[1, 0]
+                self.omegas_c[..., 1] += noise[0, 1]
 
     @property
     def diag(self) -> torch.Tensor:
@@ -141,7 +141,9 @@ class RydbergHamiltonian:
         # (-∑ⱼΔⱼnⱼ + ∑ᵢ﹥ⱼUᵢⱼnᵢnⱼ)|ψ❭
         result = self.diag * vec
         # ∑ⱼΩⱼ/2[cos(ϕⱼ)σˣⱼ + sin(ϕⱼ)σʸⱼ]|ψ❭
-        if self.complex:
+        if self.omegas.dim() > 1:  # a block of states, one H per row
+            self._apply_sigma_operators_rows(result, vec)
+        elif self.complex:
             self._apply_sigma_operators_complex(result, vec)
         else:
             self._apply_sigma_operators_real(result, vec)
@@ -193,6 +195,23 @@ class RydbergHamiltonian:
                 alpha=c_omega_n[1],
             )
 
+    def _apply_sigma_operators_rows(
+        self, result: torch.Tensor, vec: torch.Tensor
+    ) -> None:
+        """
+        As `_apply_sigma_operators_complex`, for a block of R states (R, 2ᴺ) with
+        Ωⱼ, ϕⱼ of shape (R, N): the coefficients differ between rows, so they are
+        applied as a per-row product instead of the scalar `alpha` of `index_add_`.
+        """
+        coefs = self.omegas_c if self.complex else torch.stack((self.omegas,) * 2, -1)
+        rows = vec.shape[:-1]
+        for n in range(self.nqubits):
+            shape_n = (*rows, 2**n, 2, 2 ** (self.nqubits - n - 1))
+            vec_n, result_n = vec.view(shape_n), result.view(shape_n)
+            coef = coefs[..., n, :, None, None]  # (R, 2, 1, 1)
+            result_n[..., 1, :].addcmul_(vec_n[..., 0, :], coef[:, 0])
+            result_n[..., 0, :].addcmul_(vec_n[..., 1, :], coef[:, 1])
+
     def _create_diagonal(self) -> torch.Tensor:
         """
         Return the diagonal elements of the Rydberg Hamiltonian matrix
@@ -202,18 +221,20 @@ class RydbergHamiltonian:
         from the real interaction part `interaction_diag`.
         """
         diag = self.interaction_diag.to(torch.complex128)
+        rows = diag.shape[:-1]  # () for a state vector, (R,) for a block of R rows
 
         if self.noise is not None:
             for i in range(self.nqubits):
-                diag = diag.view(2**i, 2, -1)
-                diag[:, 0, :] += self.noise[0, 0]
-                diag[:, 1, :] += self.noise[1, 1]
+                diag = diag.view(*rows, 2**i, 2, -1)
+                diag[..., 0, :] += self.noise[0, 0]
+                diag[..., 1, :] += self.noise[1, 1]
 
         for i in range(self.nqubits):
-            diag = diag.view(2**i, 2, -1)
-            i_fixed = diag[:, 1, :]
-            i_fixed -= self.deltas[i]
-        return diag.view(-1)
+            diag = diag.view(*rows, 2**i, 2, -1)
+            i_fixed = diag[..., 1, :]
+            # a 0-d Δᵢ for a state vector: it may stay on the CPU, unlike a block's
+            i_fixed -= self.deltas[:, i, None, None] if rows else self.deltas[i]
+        return diag.view(*rows, -1)
 
     def spectral_bounds(
         self,
@@ -240,7 +261,7 @@ class RydbergHamiltonian:
     def _bounds(self, real_diag: torch.Tensor) -> tuple[float, float, float]:
         """(min(d) - R, max(d) + R, R) for `spectral_bounds`, with a single sync."""
         d_min, d_max = torch.aminmax(real_diag)
-        radius = self.omegas.abs().sum().to(real_diag)
+        radius = self.omegas.abs().sum(-1).max().to(real_diag)  # max over a block's rows
         d_min, d_max, radius = torch.stack((d_min, d_max, radius)).tolist()
         return d_min - radius, d_max + radius, radius
 

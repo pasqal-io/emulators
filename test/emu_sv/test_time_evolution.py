@@ -545,3 +545,29 @@ def test_lanczos_memory_accounting(cap: int) -> None:
             )
             bound = 1 + cap + max(KRYLOV_EXTRA_VECTORS, ham.working_vectors)
             assert result <= bound + workspace + 0.01
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("noise_kind", [None, "relaxation", "eff_noise"])
+def test_chebyshev_block_one_dt_per_row(noise_kind: str | None) -> None:
+    """A block of states, each row with its own H and dt, forward, backward and zero."""
+    torch.manual_seed(1337)
+    N, tolerance = 4, 1e-10
+    dts = [1.0, -0.3, 0.0, 0.05]
+    noise = make_noise(noise_kind) if noise_kind else None
+    params = [get_randn_ham_params(N, with_phase=True) for _ in dts]
+    rows = [make_noisy_hamiltonian(p, noise) for p in params]
+    block = RydbergHamiltonian(
+        *(torch.stack(t) for t in zip(*params)),
+        device=torch.device(device),
+        noise=noise,
+        interaction_diag=torch.stack([row.interaction_diag for row in rows]),
+    )
+    state_in = torch.stack([get_randn_state(N, device=device) for _ in dts])
+    dt = torch.tensor(dts, dtype=torch.float64, device=device)[:, None]
+
+    state_out = Chebyshev()(block, dt, state_in, tolerance)
+    for r, p in enumerate(params):
+        h = dense_rydberg_hamiltonian(*p, noise=noise).to(state_in.device)
+        expected = torch.linalg.matrix_exp(-1j * dts[r] * h) @ state_in[r]
+        assert torch.allclose(expected, state_out[r], atol=10 * tolerance)
