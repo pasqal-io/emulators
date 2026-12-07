@@ -434,7 +434,7 @@ class FusedRydbergHamiltonian(RydbergHamiltonian):
         """
         d = _make_diagonal(self.interaction_diag, self._table(), self.noise is not None)
         real_d = d.real if d.is_complex() else d
-        return (d, *self._bounds(real_d), *self._imag_bounds())
+        return (d, *self._bounds(real_d), *self.imag_bounds())
 
     def shifted(
         self, shift: complex, diag: torch.Tensor | None = None

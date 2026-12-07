@@ -106,9 +106,14 @@ class RydbergHamiltonian:
             self._diag = self._create_diagonal()
         return self._diag
 
+    # State-sized tensors `make_op`'s operator holds at its peak, output included:
+    # `__mul__` (and the fused kernel) write into one fresh tensor, scaled in place.
+    # `krylov_exp_impl` uses it to bound the memory of a call.
+    working_vectors: int = 1
+
     def make_op(self, factor: complex) -> Callable[[torch.Tensor], torch.Tensor]:
         """Return the operator x ↦ factor·(H x), e.g. -i dt H for `krylov_exp`."""
-        return lambda x: factor * (self * x)
+        return lambda x: (self * x).mul_(factor)
 
     def __mul__(self, vec: torch.Tensor) -> torch.Tensor:
         """
@@ -222,7 +227,7 @@ class RydbergHamiltonian:
         instead of being built again.
         """
         d = self._create_diagonal()
-        return (d, *self._bounds(d.real), *self._imag_bounds())
+        return (d, *self._bounds(d.real), *self.imag_bounds())
 
     def _bounds(self, real_diag: torch.Tensor) -> tuple[float, float, float]:
         """(min(d) - R, max(d) + R, R) for `spectral_bounds`, with a single sync."""
@@ -231,7 +236,7 @@ class RydbergHamiltonian:
         d_min, d_max, radius = torch.stack((d_min, d_max, radius)).tolist()
         return d_min - radius, d_max + radius, radius
 
-    def _imag_bounds(self) -> tuple[float, float]:
+    def imag_bounds(self) -> tuple[float, float]:
         """(im_lower, im_upper) of `spectral_bounds`: -(max, min) eigenvalue of Γ."""
         if self.noise is None:
             return 0.0, 0.0
