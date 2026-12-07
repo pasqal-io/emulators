@@ -1130,3 +1130,216 @@ def test_end_to_end_monte_carlo_chebyshev_matches_lanczos():
     # within that window the methods converge to different points, so the
     # trajectories agree to ~1e-4, not to the krylov_tolerance
     assert torch.allclose(occupation, expected, atol=2e-3)
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+def test_end_to_end_monte_carlo_batches() -> None:
+    """
+    Monte Carlo trajectories run in batches (`mc_batch_size`) sample the same
+    distribution as one by one. Amplitude and detuning noise give every trajectory
+    its own Hamiltonian, so the rows of a batch differ; relaxation and dephasing
+    make them jump. 120 trajectories in batches of 16 leave a last batch of 8.
+    """
+    from emu_base import PulserData
+    from emu_sv.sv_backend_impl import SVBackendImpl, run_monte_carlo_batch
+
+    natoms, n_traj, batch_size = 3, 120, 16
+    pulse = pulser.Pulse.ConstantAmplitude(
+        2 * math.pi, pulser.waveforms.ConstantWaveform(500, 1.0), 0.0
+    )
+    reg = pulser.Register.rectangle(1, natoms, spacing=7, prefix="q")
+    seq = pulser.Sequence(reg, pulser.MockDevice)
+    seq.declare_channel("ising_global", "rydberg_global")
+    seq.add(pulse, "ising_global")
+    noise_model = pulser.noise_model.NoiseModel(
+        relaxation_rate=1.0, dephasing_rate=1.0, amp_sigma=0.1, detuning_sigma=0.5
+    )
+
+    class RowOccupation(Occupation):
+        """Not exactly `Occupation`: evaluated row by row, unlike in a block."""
+
+    def config(mc_batch_size: int) -> SVConfig:
+        return SVConfig(
+            dt=10,
+            observables=[
+                Occupation(evaluation_times=[0.5, 1.0]),
+                RowOccupation(evaluation_times=[0.5, 1.0], tag_suffix="rows"),
+                Energy(evaluation_times=[1.0]),
+            ],
+            noise_model=noise_model,
+            n_trajectories=n_traj,
+            mc_batch_size=mc_batch_size,
+            gpu=False,
+            log_level=100,
+        )
+
+    def seed() -> None:
+        random.seed(5)
+        np.random.seed(5)
+        torch.manual_seed(5)
+
+    def trajectories(mc_batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        seed()
+        cfg = config(mc_batch_size)
+        data = PulserData(sequence=seq, config=cfg, dt=cfg.dt).get_sequences()
+        results, batch = [], []  # built batch by batch, as SVBackend.run does
+        for sequence_data in data:
+            batch.append(SVBackendImpl(cfg, sequence_data))
+            if len(batch) == mc_batch_size:
+                results += (
+                    run_monte_carlo_batch(batch) if batch[1:] else [batch[0]._run()]
+                )
+                batch = []
+        results += run_monte_carlo_batch(batch) if batch else []
+        occupations = torch.stack([torch.stack(r.occupation) for r in results])
+        for r in results:  # occupations of the block and of each row agree
+            rows = torch.stack(r.occupation_rows)
+            assert torch.allclose(rows, torch.stack(r.occupation), atol=1e-12)
+        energies = torch.tensor([r.energy[-1] for r in results])
+        return occupations, energies
+
+    batched = trajectories(batch_size)
+    for one_by_one, in_batches in zip(trajectories(1), batched):
+        error = (one_by_one.var(0) / n_traj + in_batches.var(0) / n_traj).sqrt()
+        assert ((one_by_one.mean(0) - in_batches.mean(0)).abs() <= 4 * error).all()
+
+    seed()
+    result = SVBackend(seq, config=config(batch_size)).run()
+    assert torch.allclose(torch.stack(result.occupation), batched[0].mean(0))
+    assert result.energy[-1] == approx(batched[1].mean().item())
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("detuning_sigma", [0.0, 0.5])
+def test_monte_carlo_batches_with_bad_atoms(detuning_sigma: float) -> None:
+    """
+    Bad atoms are not simulated, so trajectories differ in size and in which atoms
+    they simulate, and may simulate none. Batches give the results of one by one, here
+    without randomness: the noise is too weak for a jump. With `detuning_sigma`, each
+    trajectory has its own Hamiltonian.
+    """
+    from emu_sv.sv_backend_impl import run_monte_carlo_batch
+
+    pulse = pulser.Pulse.ConstantAmplitude(
+        2 * math.pi, pulser.waveforms.ConstantWaveform(200, 1.0), 0.3
+    )
+    seq = pulser.Sequence(
+        pulser.Register.rectangle(1, 3, spacing=7, prefix="q"), pulser.MockDevice
+    )
+    seq.declare_channel("ising_global", "rydberg_global")
+    seq.add(pulse, "ising_global")
+
+    def run(mc_batch_size: int) -> Results:
+        random.seed(5)
+        np.random.seed(5)
+        torch.manual_seed(5)
+        config = SVConfig(
+            dt=10,
+            observables=[
+                Occupation(evaluation_times=[0.5, 1.0]),
+                CorrelationMatrix(evaluation_times=[1.0]),
+                Energy(evaluation_times=[1.0]),
+            ],
+            noise_model=pulser.noise_model.NoiseModel(
+                relaxation_rate=1e-12,
+                state_prep_error=0.5,
+                detuning_sigma=detuning_sigma,
+            ),
+            n_trajectories=40,
+            solver=Solver.MONTECARLO,
+            mc_batch_size=mc_batch_size,
+            gpu=False,
+            log_level=100,
+        )
+        return SVBackend(seq, config=config).run()
+
+    expected = run(1)
+    with patch(
+        "emu_sv.sv_backend.run_monte_carlo_batch", wraps=run_monte_carlo_batch
+    ) as batch:
+        result = run(4)
+    sizes = [{impl.n_simulated for impl in c.args[0]} for c in batch.call_args_list]
+    assert set().union(*sizes) == {1, 2, 3}  # and all atoms bad: not in a batch
+    for tag in ("occupation", "correlation_matrix", "energy"):
+        for value, reference in zip(getattr(result, tag), getattr(expected, tag)):
+            assert torch.allclose(
+                torch.as_tensor(value), torch.as_tensor(reference), atol=1e-9
+            ), tag
+
+
+def test_monte_carlo_batch_stored_states_own_their_memory() -> None:
+    """
+    `StateResult` deep-copies the state, and the copy of a view has the storage of its
+    whole base: a stored state must not carry the other rows of its batch. The noise is
+    too weak to change the norm, or normalising the state would make a new one.
+    """
+    from emu_base import PulserData
+    from emu_sv.sv_backend_impl import SVBackendImpl, run_monte_carlo_batch
+
+    pulse = pulser.Pulse.ConstantAmplitude(
+        2 * math.pi, pulser.waveforms.ConstantWaveform(100, 0.0), 0.0
+    )
+    seq = pulser.Sequence(
+        pulser.Register.rectangle(1, 2, spacing=7, prefix="q"), pulser.MockDevice
+    )
+    seq.declare_channel("ising_global", "rydberg_global")
+    seq.add(pulse, "ising_global")
+    config = SVConfig(
+        dt=10,
+        observables=[StateResult(evaluation_times=[0.0, 0.5, 1.0])],
+        noise_model=pulser.noise_model.NoiseModel(relaxation_rate=1e-12),
+        n_trajectories=4,
+        solver=Solver.MONTECARLO,
+        gpu=False,
+        log_level=100,
+    )
+    data = PulserData(sequence=seq, config=config, dt=config.dt).get_sequences()
+    results = run_monte_carlo_batch([SVBackendImpl(config, d) for d in data])
+    states = [state.data for result in results for state in result.state]
+    assert len(states) == 4 * 3
+    for state in states:
+        assert state.untyped_storage().nbytes() == state.numel() * state.element_size()
+
+
+def test_monte_carlo_batch_capped_at_one_row_stays_batched() -> None:
+    """
+    A memory cap of one row runs one-row batches, not the one-by-one path; above
+    MC_BATCH_MAX_QUBITS, the trajectories run one by one.
+    """
+    from emu_sv.sv_backend_impl import run_monte_carlo_batch
+
+    pulse = pulser.Pulse.ConstantAmplitude(
+        2 * math.pi, pulser.waveforms.ConstantWaveform(100, 0.0), 0.0
+    )
+    seq = pulser.Sequence(
+        pulser.Register.rectangle(1, 2, spacing=7, prefix="q"), pulser.MockDevice
+    )
+    seq.declare_channel("ising_global", "rydberg_global")
+    seq.add(pulse, "ising_global")
+
+    config = SVConfig(
+        dt=10,
+        observables=[Occupation(evaluation_times=[1.0])],
+        noise_model=pulser.noise_model.NoiseModel(relaxation_rate=1.0),
+        n_trajectories=3,
+        solver=Solver.MONTECARLO,
+        mc_batch_size=4,
+        gpu=False,
+        log_level=100,
+    )
+
+    with (
+        patch("emu_sv.sv_backend.mc_batch_rows", return_value=1),
+        patch.object(SVBackend, "_run_from_sequence_data", side_effect=AssertionError),
+        patch(
+            "emu_sv.sv_backend.run_monte_carlo_batch", wraps=run_monte_carlo_batch
+        ) as batch,
+    ):
+        SVBackend(seq, config=config).run()
+    assert batch.call_count == 3
+    with (
+        patch("emu_sv.sv_backend.MC_BATCH_MAX_QUBITS", 1),  # 2 atoms > 1
+        patch("emu_sv.sv_backend.run_monte_carlo_batch") as batch,
+    ):
+        SVBackend(seq, config=config).run()
+    batch.assert_not_called()
