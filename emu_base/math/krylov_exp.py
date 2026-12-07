@@ -48,7 +48,7 @@ def _small_matrix_exp(m: torch.Tensor) -> torch.Tensor:
     of a small state. The state-sized operations keep torch's thread count.
     """
     threads = torch.get_num_threads()
-    if threads == 1 or m.device.type != "cpu":
+    if threads == 1:
         return torch.linalg.matrix_exp(m)  # type: ignore[no-any-return]
     torch.set_num_threads(1)
     try:
@@ -144,7 +144,7 @@ def _krylov_loop(
         lanczos_vectors.append(w)
 
         # Compute exponential of extended T matrix
-        T[j + 2, j + 1] = 1  # will be overwritten by line 62 in the next iteration
+        T[j + 2, j + 1] = 1  # will be overwritten by line 133 in the next iteration
         expd = _small_matrix_exp(T[: j + 3, : j + 3])
 
         # Local truncation error estimation
@@ -165,12 +165,9 @@ def _krylov_loop(
                 iteration_count=j + 1,
             )
 
-    result = _linear_combination(
-        expd[: len(lanczos_vectors), 0], lanczos_vectors, initial_norm
-    )
     v *= initial_norm  # restore the input for a retry with a smaller step
     return KrylovExpResult(
-        result=result,
+        result=v,  # just return anything, we currently don't use it.
         converged=False,
         happy_breakdown=False,
         iteration_count=max_krylov_dim,
