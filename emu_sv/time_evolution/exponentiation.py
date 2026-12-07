@@ -146,13 +146,28 @@ class Lanczos(Exponentiation):
         tolerance /= 2.0  # Saad's factor
         if rho > 1.0:
             tolerance /= 1.0 + math.sqrt(2.0)  # Crouzeix–Palencia constant
-        substeps = max(1, math.ceil(alpha / budget))  # the term count is ≥ α
-        while (
-            len(exp_chebyshev_coefficients(alpha / substeps, tolerance / substeps, rho))
-            > budget
-        ):
-            substeps += 1
-        return substeps
+
+        def fits(substeps: int) -> bool:
+            coefficients = exp_chebyshev_coefficients(
+                alpha / substeps, tolerance / substeps, rho
+            )
+            return len(coefficients) <= budget
+
+        # The term count is ≥ α, so fewer than α / budget sub-steps never fit. Above
+        # that it exceeds α by an offset ~ log(1/tolerance), which dominates small
+        # budgets: double until a count fits, then bisect, the term count being
+        # non-increasing in the number of sub-steps.
+        high = max(1, math.ceil(alpha / budget))
+        low = high - 1  # does not fit (or is 0)
+        while not fits(high):
+            low, high = high, 2 * high
+        while high - low > 1:
+            mid = (low + high) // 2
+            if fits(mid):
+                high = mid
+            else:
+                low = mid
+        return high
 
     def __call__(
         self,

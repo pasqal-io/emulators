@@ -358,7 +358,7 @@ class SVBackendImpl:
                 phis=self.phi[0],
                 pulser_lindblads=self.pulser_lindblads,
                 interaction_matrix=self.interaction_matrix(
-                    0.5 * (self.target_times[step_idx] + self.target_times[step_idx + 1])
+                    self._midpoint(step_idx, step_idx + 1)
                 )[0],
                 device=state.data.device,
             )
