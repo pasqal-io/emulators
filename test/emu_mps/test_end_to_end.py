@@ -622,38 +622,33 @@ def test_initial_state_copy() -> None:
     )
 
 
-def test_initial_state_not_from_amplitudes_disables_reordering(capsys) -> None:
+@pytest.mark.parametrize("from_amplitudes", [False, True])
+def test_initial_state_that_cannot_be_reordered(from_amplitudes: bool, capsys) -> None:
     # "b" sits between "a" and "c", so the optimal qubit ordering is not trivial
     reg = pulser.Register({"a": (0, 0), "c": (14, 0), "b": (7, 0)})
     seq = pulser.Sequence(reg, pulser.MockDevice)
     seq.declare_channel("ising_global", "rydberg_global")
     seq.add(pulser.Pulse.ConstantPulse(100, 0.0, 0.0, 0.0), "ising_global")
 
-    # |rgg> built from its factors (g at index 0, r at index 1), not from amplitudes
+    # |rgg> (g at index 0, r at index 1) cannot be turned back into amplitudes
     r = torch.tensor([0.0, 1.0], dtype=dtype).reshape(1, 2, 1)
     g = torch.tensor([1.0, 0.0], dtype=dtype).reshape(1, 2, 1)
-    state = MPS([r, g, g], eigenstates=("r", "g"))
+    if from_amplitudes:
+        # created from amplitudes, then modified in place
+        state = MPS.from_state_amplitudes(eigenstates=("r", "g"), amplitudes={"ggg": 1.0})
+        state.factors[0] = r
+    else:
+        state = MPS([r, g, g], eigenstates=("r", "g"))
 
     config = MPSConfig(
         observables=[Occupation(evaluation_times=[1.0])], initial_state=state
     )
+    results = MPSBackend(seq, config=config).run()
     out, _ = capsys.readouterr()
     assert "using `optimize_qubit_ordering = False` instead." in out
-    assert not config.optimize_qubit_ordering
-
-    results = MPSBackend(seq, config=config).run()
     assert torch.allclose(
         results.occupation[-1], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64)
     )
-
-    # no warning when the user already disabled the reordering
-    MPSConfig(
-        observables=[Occupation(evaluation_times=[1.0])],
-        initial_state=state,
-        optimize_qubit_ordering=False,
-    )
-    out, _ = capsys.readouterr()
-    assert "using `optimize_qubit_ordering = False` instead." not in out
 
 
 @pytest.mark.usefixtures("restore_rng_state")

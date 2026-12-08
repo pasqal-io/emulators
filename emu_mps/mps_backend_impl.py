@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 import torch
 from pulser.backend import EmulationConfig, Observable, Results, State, AggregationMethod
+from pulser.exceptions.serialization import AbstractReprError
 
 from emu_base import (
     DEVICE_COUNT,
@@ -187,6 +188,23 @@ class MPSBackendImpl:
             else optimat.eye_permutation(self.qubit_count)
         )
 
+        # The initial state is reordered through its amplitudes, which only exist
+        # for a state created with from_state_amplitudes() and not modified since.
+        self._initial_state_repr: dict[str, Any] | None = None
+        initial_state = self.config.initial_state
+        if initial_state is not None and not torch.equal(
+            self.qubit_permutation, optimat.eye_permutation(self.qubit_count)
+        ):
+            try:
+                self._initial_state_repr = initial_state._to_abstract_repr()
+            except AbstractReprError:
+                logging.getLogger("emulators").warning(
+                    "emu-mps can only reorder an initial state created with"
+                    " `from_state_amplitudes()` and not modified afterwards;"
+                    " using `optimize_qubit_ordering = False` instead."
+                )
+                self.qubit_permutation = optimat.eye_permutation(self.qubit_count)
+
         self.omega = pulser_data.omega[:, self.qubit_permutation]
         self.delta = pulser_data.delta[:, self.qubit_permutation]
         self.phi = pulser_data.phi[:, self.qubit_permutation]
@@ -342,7 +360,11 @@ class MPSBackendImpl:
             self.qubit_permutation, optimat.eye_permutation(self.qubit_count)
         ):
             # permute the initial state to match with permuted Hamiltonian
-            abstr_repr = initial_state._to_abstract_repr()
+            # computed in __init__ for the initial state of the config
+            abstr_repr = self._initial_state_repr
+            self._initial_state_repr = None
+            if abstr_repr is None or initial_state is not self.config.initial_state:
+                abstr_repr = initial_state._to_abstract_repr()
             eigs = abstr_repr["eigenstates"]
             ampl = {
                 optimat.permute_string(bstr, self.qubit_permutation): amp

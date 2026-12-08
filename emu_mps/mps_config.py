@@ -170,10 +170,9 @@ class MPSConfig(EmulationConfig):
             logger.warning(
                 "Warning: The runs and samples_per_run values of the NoiseModel are ignored!"
             )
-        if self.optimize_qubit_ordering:
-            self._backend_options["optimize_qubit_ordering"] = (
-                self.can_optimize_qubit_ordering()
-            )
+        self._backend_options[
+            "optimize_qubit_ordering"
+        ] &= self.check_permutable_observables()
 
     def _expected_kwargs(self) -> set[str]:
         return super()._expected_kwargs() | {
@@ -249,7 +248,7 @@ class MPSConfig(EmulationConfig):
             obs_list.append(obs_copy)
         self._backend_options["observables"] = tuple(obs_list)
 
-    def can_optimize_qubit_ordering(self) -> bool:
+    def check_permutable_observables(self) -> bool:
         allowed_permutable_obs = set(
             [
                 "bitstrings",
@@ -261,15 +260,6 @@ class MPSConfig(EmulationConfig):
                 "energy_second_moment",
             ]
         )
-
-        # the backend reorders the initial state through its amplitudes
-        if self.initial_state is not None and self.initial_state._amplitudes is None:
-            logging.getLogger("emulators").warning(
-                "emu-mps can only reorder an initial state created with"
-                " `MPS.from_state_amplitudes()`;"
-                " using `optimize_qubit_ordering = False` instead."
-            )
-            return False
 
         actual_obs = set([obs._base_tag for obs in self.observables])
         not_allowed = actual_obs.difference(allowed_permutable_obs)
