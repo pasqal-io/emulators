@@ -172,7 +172,7 @@ class MPSConfig(EmulationConfig):
             )
         if self.optimize_qubit_ordering:
             self._backend_options["optimize_qubit_ordering"] = (
-                self.check_permutable_observables()
+                self.can_optimize_qubit_ordering()
             )
 
     def _expected_kwargs(self) -> set[str]:
@@ -249,7 +249,7 @@ class MPSConfig(EmulationConfig):
             obs_list.append(obs_copy)
         self._backend_options["observables"] = tuple(obs_list)
 
-    def check_permutable_observables(self) -> bool:
+    def can_optimize_qubit_ordering(self) -> bool:
         allowed_permutable_obs = set(
             [
                 "bitstrings",
