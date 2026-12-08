@@ -79,7 +79,9 @@ class MPSBackend(EmulatorBackend):
         while not impl.is_finished():
             impl.progress()
 
+        results = impl.permute_results(impl.results, impl.config.optimize_qubit_ordering)
+
         if impl.autosave_file.is_file():
             os.remove(impl.autosave_file)
 
-        return impl.permute_results(impl.results, impl.config.optimize_qubit_ordering)
+        return results
