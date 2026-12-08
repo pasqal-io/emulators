@@ -4,6 +4,7 @@ from typing import Sequence, TypeVar
 
 import torch
 
+from emu_base import DEVICE_COUNT
 from emu_sv.dense_state import DenseState
 
 from pulser.backend import State
@@ -74,7 +75,11 @@ class StateVector(DenseState):
             ```
         """
 
-        vector = torch.zeros(2**num_sites, dtype=dtype)
+        # Allocated on the target device directly: a CPU tensor would be filled by
+        # torch's OpenMP threads from n = 16 on (2^n > its grain size), which can stall
+        # for a scheduler time slice (ms), and then copied to the GPU.
+        device = "cuda" if gpu and DEVICE_COUNT > 0 else "cpu"
+        vector = torch.zeros(2**num_sites, dtype=dtype, device=device)
         return cls(vector, gpu=gpu, eigenstates=eigenstates)
 
     @classmethod
