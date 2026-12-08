@@ -871,6 +871,7 @@ def test_autosave(tmp_path, monkeypatch) -> None:
 
     evaluation_times = [1.0 / 30.0, 1.0 / 3.0, 0.5]
     energy = Energy(evaluation_times=evaluation_times)
+    occupation = Occupation(evaluation_times=evaluation_times)
 
     save_simulation_original = MPSBackendImpl.save_simulation
     save_file = None
@@ -898,7 +899,9 @@ def test_autosave(tmp_path, monkeypatch) -> None:
         save_simulation_mock.side_effect = save_simulation_mock_side_effect
 
         with pytest.raises(Exception) as e:
-            MPSBackend(seq, config=MPSConfig(observables=[energy], autosave_dt=600)).run()
+            MPSBackend(
+                seq, config=MPSConfig(observables=[energy, occupation], autosave_dt=600)
+            ).run()
 
         assert str(e.value) == "Process killed!"
 
@@ -908,13 +911,19 @@ def test_autosave(tmp_path, monkeypatch) -> None:
     assert not save_file.is_file()
 
     results_expected = MPSBackend(
-        seq, config=MPSConfig(observables=[energy], autosave_dt=600)
+        seq, config=MPSConfig(observables=[energy, occupation], autosave_dt=600)
     ).run()
 
+    # the register is reordered internally, so this checks resume() undoes it
+    assert results_after_resume.atom_order == results_expected.atom_order
     for t in evaluation_times:
         assert torch.allclose(
             results_after_resume.get_result("energy", t),
             results_expected.get_result("energy", t),
+        )
+        assert torch.allclose(
+            results_after_resume.get_result("occupation", t),
+            results_expected.get_result("occupation", t),
         )
 
 
