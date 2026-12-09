@@ -30,8 +30,22 @@ Cache blocking:
 The kernel is bound by memory bandwidth, and x[k ^ bit_n] is only cheap when it is
 still in the L2 cache of the GPU. Programs run roughly in the order of their id, so
 when program p handles block p of the state, the cache holds a window of the state
-around k, and the neighbours of the lowest bits are in it. Those of the higher bits
-are not, and each of them costs a full read of the state from DRAM.
+around k, and you have to reuse it as much as possible before working on output
+indices that require a different window.
+
+For n such that 2**n fits within the cache window
+organize blocks as follows, and loop over n:
+
+                 | first block of v   | second block of v   | ... |
+permute with ^(2**n)        ↓                   ↓
+                 | first block of out | second block of out | ... |
+
+Each block will operate only on the corresponding window, which will fit in cache,
+and as you loop over n, the cache is reused. This moves 40 bytes per index of out.
+For the high qubits, for each n a block of out would read from a different cache window,
+and you need DRAM accesses for each iteration.  So loop as follows instead:
+
+
 
 For large states, H is therefore applied in two passes. The first one does the
 diagonal and the low bits, in the order above. The second one adds the terms of the
@@ -43,7 +57,8 @@ handled by 2^h consecutive programs, so each of them is read from DRAM once and
 found in the cache the other h times.
 
 Per basis state, this moves 40 + 48 bytes through DRAM (x, real diagonal and out;
-then x and out twice), where a single pass moves 40 + 16 for each bit out of reach.
+then x and out twice), where a single pass moves 40 + 16*(num bits that overflow L2)
+
 
 Chebyshev recurrence:
 
@@ -233,6 +248,7 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
         """
         One pass of out = s·(H x), with the complex scalar s read from s_ptr (float64
         pair), or of the Chebyshev recurrence out = s·(H x) - out, acc += c·out.
+        H is defined indirectly by diag_ptr and tab_ptr
 
         A pass computes r = s·(H' x), H' being the single-qubit terms of the qubits
         FIRST ≤ n < STOP (n = 0 is the leading bit), plus the diagonal with DIAG. The

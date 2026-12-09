@@ -132,6 +132,7 @@ def chebyshev_exp(
             out.sub_(prev)  # Tₖ = 2ATₖ₋₁ - Tₖ₋₂
             acc.add_(out, alpha=coef)
         else:
+            # do lines 131-133 in 1 kernel for speed
             step(cur, prev, acc, coefs_on_device[k : k + 1])  # Tₖ over Tₖ₋₂
             out = prev
         prev, cur = cur, out

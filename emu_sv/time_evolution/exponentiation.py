@@ -285,6 +285,8 @@ class Chebyshev(Exponentiation):
         shifted = ham.shifted(shift, d)
         del d
         op = shifted.make_op(2 / radius)
+        # if no fused kernel exists, this will be none, and the chebyshev recurrence
+        # will be computed as separate torch functions.
         step = shifted.make_chebyshev_step(2 / radius)
         phase = cmath.exp(-1j * dt * shift / substeps)
         tolerance = tolerance / substeps
