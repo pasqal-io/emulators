@@ -716,6 +716,7 @@ def test_monte_carlo_without_drive():
     )
     for seed in range(20):
         random.seed(seed)
+        # no error should occur
         SVBackend._run_from_sequence_data(data, config)
 
 
