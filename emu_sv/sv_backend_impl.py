@@ -133,7 +133,7 @@ class SVBackendImpl:
         self.delta = data.delta
         self.phi = data.phi
         self.nsteps = data.omega.shape[0]
-        # bad qubits will be removed in init_dark_qubits
+        # in init_dark_qubits, omega will be truncated to exclude bad atoms
         self.nqubits = data.omega.shape[1]
         self.interaction_matrix = data.interaction_matrix
 
