@@ -325,15 +325,24 @@ class EvolveMonteCarlo(BaseStepper):
             if new_norm_gap > 0.0:
                 current_time = chunk_end
             else:
-                root_finder = BrentsRootFinder(
-                    start=current_time,
-                    end=chunk_end,
-                    f_start=old_norm_gap,
-                    f_end=new_norm_gap,
-                    epsilon=tol,
+                chunk_start, current_time = current_time, chunk_end
+                # When the jump time is predicted exactly (a uniform decay of the norm,
+                # e.g. without drive), the norm can end the chunk exactly on the
+                # threshold: the jump is then at the end of the chunk, already reached.
+                root_finder = (
+                    BrentsRootFinder(
+                        start=chunk_start,
+                        end=chunk_end,
+                        f_start=old_norm_gap,
+                        f_end=new_norm_gap,
+                        epsilon=tol,
+                    )
+                    if new_norm_gap < 0.0
+                    else None
                 )
-                current_time = chunk_end
-                while not root_finder.is_converged(tolerance=tol):
+                while root_finder is not None and not root_finder.is_converged(
+                    tolerance=tol
+                ):
                     target_time = root_finder.get_next_abscissa()
                     state = self.evolve(
                         target_time - current_time, ham, state, krylov_tolerance
