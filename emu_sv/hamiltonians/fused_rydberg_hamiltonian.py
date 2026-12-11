@@ -80,10 +80,7 @@ diagonal and the low bits, in the order above (`_low_pass_kernel`). The second o
 adds the terms of the h leading qubits (`_high_qubits`, `_high_pass_kernel`), and
 visits the blocks in a different order (`_high_pass_offsets`): seeing the state as a
 matrix with a row for each value of the h leading bits, it goes column by column
-instead of row by row. The 2^h
-blocks of a column are each other's neighbours for all h leading bits, and they are
-handled by 2^h consecutive programs, so each of them is read from DRAM once and
-found in the cache the other h times.
+instead of row by row.
 
 Per basis state, this moves 40 + 48 bytes through DRAM (x, real diagonal and out;
 then x and out twice), where a single pass moves 40 + 16*(num bits that overflow L2)
