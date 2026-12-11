@@ -30,7 +30,14 @@ from emu_base.math.double_krylov import double_krylov
 from emu_base.math.krylov_exp import DEFAULT_MAX_KRYLOV_DIM, krylov_exp, krylov_exp_impl
 from test.utils_testing import randn_interaction_matrix
 from emu_base import SequenceData, HamiltonianType
-from pulser.backend import Results
+from pulser.backend import (
+    CorrelationMatrix,
+    Energy,
+    EnergySecondMoment,
+    EnergyVariance,
+    Results,
+    StateResult,
+)
 import pytest
 import logging
 
@@ -531,11 +538,12 @@ def test_evolve_step_reads_interaction_at_midpoint():
     assert times == [15.0, 25.0]
 
 
-def test_dark_qubit_interaction_matrix_is_memoised():
-    """With state preparation errors, the masked matrix is built once per matrix
-    object of the adapter, so that steps on the same side of an SLM end fuse."""
+def test_bad_atoms_are_not_simulated():
+    """Bad atoms are left out of the simulated system, and the interaction matrix of
+    the good atoms is built once per matrix object of the adapter, so that steps on
+    the same side of an SLM end fuse."""
     omega = torch.ones((4, 3), dtype=torch.float64)
-    full = torch.ones((1, 3, 3), dtype=torch.float64)
+    full = torch.arange(9, dtype=torch.float64).reshape(1, 3, 3)
     config = SVConfig(observables=[], gpu=False, log_level=logging.WARN)
     data = make_sequence_data(
         omega,
@@ -545,11 +553,171 @@ def test_dark_qubit_interaction_matrix_is_memoised():
     )
     impl = SVBackendImpl(config, data)
 
-    masked = impl.interaction_matrix(5.0)
-    assert impl.interaction_matrix(25.0) is masked
-    assert masked[0, 1].tolist() == [0.0] * 3 and masked[0, :, 1].tolist() == [0.0] * 3
-    assert masked[0, 0, 2] == 1.0
+    assert impl.nqubits == 3
+    assert impl.omega.shape == impl.delta.shape == impl.phi.shape == (4, 2)
+    assert impl.state.data.shape == (4,)
+    reduced = impl.interaction_matrix(5.0)
+    assert impl.interaction_matrix(25.0) is reduced
+    assert reduced.tolist() == [[[0.0, 2.0], [6.0, 8.0]]]
     assert impl.fused_intervals() == [(0, 4)]
+
+
+def _sigma(label: str) -> torch.Tensor:
+    return {
+        "x": torch.tensor([[0, 1], [1, 0]], dtype=torch.complex128),
+        "y": torch.tensor([[0, -1j], [1j, 0]], dtype=torch.complex128),
+        "z": torch.tensor([[1, 0], [0, -1]], dtype=torch.complex128),
+        "-": torch.tensor([[0, 1], [0, 0]], dtype=torch.complex128),
+    }[label]
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("solver", [None, Solver.LINDBLAD, Solver.MONTECARLO])
+def test_bad_atom_results_match_register_without_it(solver):
+    """A run with a bad atom gives the results of the run without it, with the bad
+    atom in the ground state: no drive, interaction or noise acts on it."""
+    nsteps, good = 10, [0, 2]
+    torch.manual_seed(0)
+    omega = 1.0 + torch.rand((nsteps, 3), dtype=torch.float64)
+    delta = torch.rand((nsteps, 3), dtype=torch.float64)
+    interaction = torch.rand((3, 3), dtype=torch.float64)
+    interaction = (interaction + interaction.T).fill_diagonal_(0.0).unsqueeze(0)
+    lindblad_ops = [] if solver is None else [0.5 * _sigma("x"), 0.3 * _sigma("-")]
+    times = [0.5, 1.0]
+    observables = [
+        StateResult(evaluation_times=times),
+        Occupation(evaluation_times=times),
+        CorrelationMatrix(evaluation_times=times),
+        Energy(evaluation_times=times),
+        EnergyVariance(evaluation_times=times),
+        EnergySecondMoment(evaluation_times=times),
+    ]
+    kwargs = {} if solver is None else {"solver": solver}
+    config = SVConfig(
+        observables=observables, gpu=False, log_level=logging.WARN, **kwargs
+    )
+
+    def run(**data_kwargs) -> Results:
+        random.seed(1234)  # Monte Carlo jumps
+        return SVBackend._run_from_sequence_data(
+            make_sequence_data(lindblad_ops=lindblad_ops, **data_kwargs), config
+        )
+
+    with_bad = run(
+        omega=omega,
+        delta=delta,
+        interaction_matrix=lambda t: interaction,
+        bad_atoms=(False, True, False),
+        state_prep_error=0.1,
+    )
+    without = run(
+        omega=omega[:, good],
+        delta=delta[:, good],
+        interaction_matrix=lambda t: interaction[:, good][:, :, good],
+    )
+
+    for i in range(len(times)):
+        reduced = without.state[i].data
+        if solver == Solver.LINDBLAD:
+            expected = torch.zeros((8, 8), dtype=torch.complex128)
+            expected.view(2, 2, 2, 2, 2, 2)[:, 0, :, :, 0, :] = reduced.view(2, 2, 2, 2)
+        else:
+            expected = torch.zeros(8, dtype=torch.complex128)
+            expected.view(2, 2, 2)[:, 0, :] = reduced.view(2, 2)
+        assert torch.allclose(with_bad.state[i].data, expected)
+
+        occupation = without.occupation[i]
+        assert torch.allclose(
+            with_bad.occupation[i],
+            torch.tensor([occupation[0], 0.0, occupation[1]], dtype=torch.float64),
+        )
+        correlation = torch.zeros((3, 3), dtype=torch.float64)
+        correlation[[[0], [2]], [0, 2]] = without.correlation_matrix[i]
+        assert torch.allclose(with_bad.correlation_matrix[i], correlation)
+        for tag in ("energy", "energy_variance", "energy_second_moment"):
+            assert torch.allclose(
+                getattr(with_bad, tag)[i], getattr(without, tag)[i]
+            ), tag
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("solver", [Solver.LINDBLAD, Solver.MONTECARLO])
+def test_no_lindblad_noise_on_bad_atoms(solver):
+    """Without drive, σx noise excites good atoms but not bad ones."""
+    random.seed(1234)
+    nsteps = 100
+    config = SVConfig(
+        observables=[Occupation(evaluation_times=[1.0])],
+        gpu=False,
+        log_level=logging.WARN,
+        solver=solver,
+    )
+    data = make_sequence_data(
+        torch.zeros((nsteps, 2), dtype=torch.float64),
+        lindblad_ops=[_sigma("x")],
+        bad_atoms=(True, False),
+        state_prep_error=0.1,
+    )
+    occupation = SVBackend._run_from_sequence_data(data, config).occupation[-1]
+    assert occupation[0] == 0.0
+    if solver == Solver.LINDBLAD:  # 1 μs of σx noise at rate 1
+        assert occupation[1] == pytest.approx((1 - math.exp(-2)) / 2)
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("solver", [None, Solver.LINDBLAD, Solver.MONTECARLO])
+def test_all_atoms_bad(solver):
+    """Nothing is evolved when all atoms are bad: they stay in the ground state."""
+    nsteps = 10
+    times = [0.5, 1.0]
+    kwargs = {} if solver is None else {"solver": solver}
+    config = SVConfig(
+        observables=[
+            StateResult(evaluation_times=times),
+            Occupation(evaluation_times=times),
+            Energy(evaluation_times=times),
+        ],
+        gpu=False,
+        log_level=logging.WARN,
+        **kwargs,
+    )
+    data = make_sequence_data(
+        torch.ones((nsteps, 2), dtype=torch.float64),
+        lambda t: torch.ones((1, 2, 2), dtype=torch.float64),
+        lindblad_ops=[] if solver is None else [_sigma("x")],
+        bad_atoms=(True, True),
+        state_prep_error=0.1,
+    )
+    results = SVBackend._run_from_sequence_data(data, config)
+    for i in range(len(times)):
+        state = results.state[i].data
+        assert state.flatten()[0] == 1.0 and torch.count_nonzero(state) == 1
+        assert results.occupation[i].tolist() == [0.0, 0.0]
+        assert results.energy[i] == 0.0
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+def test_monte_carlo_without_drive():
+    """
+    Without drive and with depolarizing noise (L†L ∝ 1), the norm decays exponentially,
+    so the jump search predicts the jump times exactly, and the norm can end a chunk
+    exactly on the jump threshold.
+    """
+    nsteps, rate = 200, 5.0
+    config = SVConfig(
+        observables=[Occupation(evaluation_times=[1.0])],
+        gpu=False,
+        log_level=logging.WARN,
+        solver=Solver.MONTECARLO,
+    )
+    data = make_sequence_data(
+        torch.zeros((nsteps, 1), dtype=torch.float64),
+        lindblad_ops=[math.sqrt(rate / 4) * _sigma(p) for p in "xyz"],
+    )
+    for seed in range(20):
+        random.seed(seed)
+        # no error should occur
+        SVBackend._run_from_sequence_data(data, config)
 
 
 @pytest.mark.usefixtures("restore_rng_state")
