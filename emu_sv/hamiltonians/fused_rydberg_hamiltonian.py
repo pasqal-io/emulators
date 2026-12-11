@@ -33,25 +33,54 @@ when program p handles block p of the state, the cache holds a window of the sta
 around k, and you have to reuse it as much as possible before working on output
 indices that require a different window.
 
-For n such that 2**n fits within the cache window
-organize blocks as follows, and loop over n:
+For the low bits, whose neighbours are close enough to stay within the cache window,
+program p handles block Bp of out (`_offsets`) and loops over n. It reads x at its
+own block (for the diagonal, and for the bits within a block, whose neighbours were
+loaded by the same program and stay in the L1 cache of its SM) and at the blocks
+B(p ^ 1), B(p ^ 2), B(p ^ 4), ... for the bits above. With 3 bits per window:
 
-                 | first block of v   | second block of v   | ... |
-permute with ^(2**n)        ↓                   ↓
-                 | first block of out | second block of out | ... |
+               x[B0]  x[B1]  x[B2]  x[B3]  x[B4]  x[B5]  x[B6]  x[B7]
+    pid 0      DRAM*  DRAM   DRAM     ·    DRAM     ·      ·      ·
+    pid 1       L2    L2*      ·    DRAM     ·    DRAM     ·      ·
+    pid 2       L2     ·     L2*     L2      ·      ·    DRAM     ·
+    pid 3        ·    L2     L2     L2*      ·      ·      ·    DRAM
+    pid 4       L2     ·      ·       ·     L2*    L2     L2      ·
+    pid 5        ·    L2      ·       ·     L2     L2*     ·     L2
+    ...
+    pid 8      next window: B0..B7 are never read again
+                                                    (* own block of the program)
 
-Each block will operate only on the corresponding window, which will fit in cache,
-and as you loop over n, the cache is reused. This moves 40 bytes per index of out.
+Each block of x is read from DRAM once, by the first program that needs it, and
+found in L2 by the others, as long as L2 holds a window of 2^(N-h) states of x
+around the current block (16·2^(N-h) bytes, 4 MiB with 18 low qubits). This moves
+40 bytes per index of out.
 For the high qubits, for each n a block of out would read from a different cache window,
-and you need DRAM accesses for each iteration.  So loop as follows instead:
+and you need DRAM accesses for each iteration. So loop as follows instead.
 
+See the state as a matrix with a row for each value of the h leading bits. Flipping
+one of them moves to another row of the same column, so the 2^h blocks of a column
+(B0..B3 for h = 2) are each other's neighbours, and nothing outside the column is
+needed. Consecutive programs handle the blocks of a column (`_high_pass_offsets`),
+and the blocks of x they read come from:
 
+                 x[B0]   x[B1]   x[B2]   x[B3]
+    pid 4c+0       ·     DRAM    DRAM      ·       writes out[B0] (row 00)
+    pid 4c+1     DRAM      ·       ·     DRAM      writes out[B1] (row 01)
+    pid 4c+2      L2       ·       ·      L2       writes out[B2] (row 10)
+    pid 4c+3       ·      L2      L2       ·       writes out[B3] (row 11)
+    pid 4c+4     next column: column c is never read again
+
+Each block of x is read h times: once from DRAM, then h - 1 times from L2. The
+programs of a column run concurrently rather than strictly in this order, so which
+read misses can vary, but the cache only has to hold one column of x: 2^h blocks of
+16·BLOCK bytes, 16 MiB for h = 10 and BLOCK = 1024 (compare MAX_HIGH_QUBITS).
 
 For large states, H is therefore applied in two passes. The first one does the
-diagonal and the low bits, in the order above. The second one adds the terms of the
-h leading qubits (`_high_qubits`), and visits the blocks in a different
-order (`_high_pass_offsets`): seeing the state as a matrix with a row for each value
-of the h leading bits, it goes column by column instead of row by row. The 2^h
+diagonal and the low bits, in the order above (`_low_pass_kernel`). The second one
+adds the terms of the h leading qubits (`_high_qubits`, `_high_pass_kernel`), and
+visits the blocks in a different order (`_high_pass_offsets`): seeing the state as a
+matrix with a row for each value of the h leading bits, it goes column by column
+instead of row by row. The 2^h
 blocks of a column are each other's neighbours for all h leading bits, and they are
 handled by 2^h consecutive programs, so each of them is read from DRAM once and
 found in the cache the other h times.
@@ -59,13 +88,17 @@ found in the cache the other h times.
 Per basis state, this moves 40 + 48 bytes through DRAM (x, real diagonal and out;
 then x and out twice), where a single pass moves 40 + 16*(num bits that overflow L2)
 
+Note that how to perform the high/low split optimally does not only depend on
+whether all memory reads fit in L2 per pass, although the optimum is close.
+The split is obtained via detailed benchmarks on the A100, see the constants below
+and the comments justifying the values.
 
 Chebyshev recurrence:
 
 `chebyshev_exp` computes each term as out = op(cur) - prev, acc += coef·out. As
 torch operations after the kernel, the subtraction and the sum each move another 48
-bytes per basis state. `_apply_kernel` can do both itself (`_recurrence_step`): it
-writes the new term over prev, which each thread reads before it writes, and the
+bytes per basis state. The kernels can do both themselves (`_recurrence_step`): they
+write the new term over prev, which each thread reads before it writes, and the
 pass that runs last also updates acc. That is the pass of the low bits, the one
 of the leading bits running first here: the accumulator is extra DRAM traffic, and
 the pass of the low bits has room for it, being bound by the latency of its loads
@@ -164,10 +197,10 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
         NQUBITS: tl.constexpr, HIGH: tl.constexpr, WIDE: tl.constexpr, BLOCK: tl.constexpr
     ):
         """
-        As `_offsets`, for the second pass of the cache-blocked `_apply_kernel`: the
-        HIGH low bits of the program id become the HIGH leading bits of the index, so
-        that 2^HIGH consecutive programs handle the blocks that only differ in those
-        bits. E.g. for HIGH = 2, with the state drawn as 4 rows of C blocks:
+        As `_offsets`, for `_high_pass_kernel`: the HIGH low bits of the program id
+        become the HIGH leading bits of the index, so that 2^HIGH consecutive
+        programs handle the blocks that only differ in those bits. E.g. for
+        HIGH = 2, with the state drawn as 4 rows of C blocks:
 
             program id:   0   4   8  ...        instead of     0    1    2  ...
                           1   5   9  ...        (`_offsets`)   C   C+1  C+2 ...
@@ -180,6 +213,22 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
         row = pid & ((1 << HIGH) - 1)  # value of the HIGH leading bits
         column = pid >> HIGH  # block within the row
         return row * (1 << (NQUBITS - HIGH)) + column * BLOCK + tl.arange(0, BLOCK)
+
+    @triton.jit
+    def _load_complex(ptr, offs):  # type: ignore[no-untyped-def]
+        """
+        Real and imaginary parts of the complex vector at ptr (interleaved float64,
+        i.e. of shape (..., 2)) at the indices offs. They are loaded as a [BLOCK, 2]
+        block, so each amplitude is one 128-bit load, and then split.
+        """
+        pair = tl.arange(0, 2)
+        return tl.split(tl.load(ptr + 2 * offs[:, None] + pair[None, :]))
+
+    @triton.jit
+    def _store_complex(ptr, offs, re, im):  # type: ignore[no-untyped-def]
+        """Store re + i·im at the indices offs, the inverse of `_load_complex`."""
+        pair = tl.arange(0, 2)
+        tl.store(ptr + 2 * offs[:, None] + pair[None, :], tl.join(re, im))
 
     @triton.jit
     def _diagonal_kernel(  # type: ignore[no-untyped-def]
@@ -219,104 +268,33 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
                     bit, tl.load(tab_ptr + 8 * n + 3), tl.load(tab_ptr + 8 * n + 1)
                 )
         if NOISE:  # output is imaginary, pack the results and store
-            pair = tl.arange(0, 2)
-            tl.store(out_ptr + 2 * offs[:, None] + pair[None, :], tl.join(dr, di))
+            _store_complex(out_ptr, offs, dr, di)
         else:  # output is real, simply store the result
             tl.store(out_ptr + offs, dr)
 
     @triton.jit
-    def _apply_kernel(  # type: ignore[no-untyped-def]
+    def _add_flip_terms(  # type: ignore[no-untyped-def]
         x_ptr,
-        out_ptr,
-        diag_ptr,
         tab_ptr,
-        s_ptr,
-        acc_ptr,
-        c_ptr,
+        offs,
+        hr,
+        hi,
         NQUBITS: tl.constexpr,
         FIRST: tl.constexpr,
         STOP: tl.constexpr,
-        COLUMNS: tl.constexpr,
-        DIAG: tl.constexpr,
-        PREV: tl.constexpr,
-        ACC: tl.constexpr,
         COMPLEX: tl.constexpr,
-        NOISE: tl.constexpr,
-        WIDE: tl.constexpr,
-        BLOCK: tl.constexpr,
     ):
         """
-        One pass of out = s·(H x), with the complex scalar s read from s_ptr (float64
-        pair), or of the Chebyshev recurrence out = s·(H x) - out, acc += c·out.
-        H is defined indirectly by diag_ptr and tab_ptr
-
-        A pass computes r = s·(H' x), H' being the single-qubit terms of the qubits
-        FIRST ≤ n < STOP (n = 0 is the leading bit), plus the diagonal with DIAG. The
-        passes of a call must cover each qubit and the diagonal once: a single one
-        with FIRST = 0 and STOP = NQUBITS, or two, see "Cache blocking" in the module
-        docstring. With COLUMNS = h > 0, the blocks are visited in the order of
-        `_high_pass_offsets` for the h leading bits. Then:
-        - PREV = 0: out = r (first pass of out = s·(H x));
-        - PREV = 1: out += r (later pass);
-        - PREV = -1: out = r - out (first pass of the recurrence, out holding the
-          term before the previous one);
-        - ACC: also acc += c·out with the new out (last pass of the recurrence), c
-          being read from c_ptr like s. acc_ptr and c_ptr are not read otherwise.
-
-        Complex tensors are passed as interleaved float64
-        (i.e. of shape (...,2) where the last index represents real and imag part)
-        and read as [BLOCK, 2] blocks, so each amplitude is one 128-bit load.
-        diag: full diagonal of H from `_diagonal_kernel`, complex only when NOISE.
-        tab: 8 float64 per qubit n, (d0, d1, f0, f1) as (re, im) pairs: f_b multiplies
-            x[k ^ bit_n] when bit_n(k) = b. Without COMPLEX, f0 = f1 is real.
-
-        Args:
-            x_ptr: pointer to the data for the state vector
-            out_ptr: pointer to the output vector
-            diag_ptr: pointer to the diagonal of the hamiltonian
-            tab_ptr: pointer to a tensor packing the hamiltonian parameters
-            s_ptr: pointer to the number s from the formula above
-            acc_ptr: pointer to the accumulator of the recurrence
-            c_ptr: pointer to the number c from the formula above
+        Return h + ∑ₙ f_b(n)·x[offs ^ bit_n] over the qubits FIRST ≤ n < STOP (n = 0
+        is the leading bit), with b = bit_n(offs) and f_b(n) read from tab (see
+        `_apply`). This does a part of all the index_add_ operations of
+        `RydbergHamiltonian.__mul__` in a loop on the device. The part it does is
+        those adresses in offs.
         """
-        pair = tl.arange(0, 2)  # for indexing real and imaginary parts
-
-        # the indices of out this program operates on
-        if COLUMNS > 0:
-            offs = _high_pass_offsets(NQUBITS, COLUMNS, WIDE, BLOCK)
-        else:
-            offs = _offsets(BLOCK, WIDE)
-
-        if not DIAG:  # the diagonal is applied by the other pass
-            hr = tl.zeros([BLOCK], dtype=tl.float64)
-            hi = tl.zeros([BLOCK], dtype=tl.float64)
-        else:
-            # load the size BLOCK subvector of the state needed by this program for
-            # applying the diagonal of H. The real and imaginary parts are loaded
-            # separately by loading as a tensor of pairs, and then splitting on the
-            # final index.
-            xr, xi = tl.split(tl.load(x_ptr + 2 * offs[:, None] + pair[None, :]))
-
-            # apply the diagonal to x, store in a register h
-            if NOISE:  # diagonal is imaginary, so handle both real and imag parts
-                dr, di = tl.split(tl.load(diag_ptr + 2 * offs[:, None] + pair[None, :]))
-                hr = dr * xr - di * xi
-                hi = dr * xi + di * xr
-            else:  # diag is real. The branch is chosen at compile time by the jit
-                d = tl.load(diag_ptr + offs)
-                hr = d * xr
-                hi = d * xi
-
-        # this does all the index_add_ operations from RydbergHamiltonian.__mul__
-        # the loop is executed on the device, leading to speedup
-        # for qubit n, it applies the corresponding single-qubit term in H
         for n in tl.static_range(FIRST, STOP):
             # x[j] ends up in out[offs] under the action of the n-th term
             mask = 1 << (NQUBITS - 1 - n)
-            j = offs ^ mask
-
-            # load the real and imag part of x[j] separately
-            yr, yi = tl.split(tl.load(x_ptr + 2 * j[:, None] + pair[None, :]))
+            yr, yi = _load_complex(x_ptr, offs ^ mask)
             if COMPLEX:  # omega complex, handle real and imag parts separately
                 # which element of the 2x2 matrix to load depends on the sign of bit n
                 # compute this sign for each index in the block using the offs vector
@@ -336,33 +314,125 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
                 w = tl.load(tab_ptr + 8 * n + 4)  # f0_n = omega_n/2
                 hr += w * yr  # scale and flip the bit, increment the register
                 hi += w * yi
+        return hr, hi
 
-        # load the scalar prefactor (e.g. -1.j*dt)
+    @triton.jit
+    def _store_scaled(  # type: ignore[no-untyped-def]
+        out_ptr, offs, hr, hi, s_ptr, OUT_SIGN: tl.constexpr
+    ):
+        """
+        Store r = s·h in out, with the complex scalar s read from s_ptr (float64
+        pair), combined with what out holds according to OUT_SIGN:
+        - 0: out = r (out is not read);
+        - 1: out = r + out (the result of the other pass);
+        - -1: out = r - out (the term before the previous one of the recurrence).
+        Return the stored value.
+        """
         s_r = tl.load(s_ptr)
         s_i = tl.load(s_ptr + 1)
-
-        # scale the register h with s, and store in out
-        out_offs = out_ptr + 2 * offs[:, None] + pair[None, :]
         res_r = s_r * hr - s_i * hi
         res_i = s_r * hi + s_i * hr
-        if PREV != 0:  # combine with what out holds
-            out_r, out_i = tl.split(tl.load(out_offs))
-            if PREV > 0:  # the result of the other pass
+        if OUT_SIGN != 0:
+            out_r, out_i = _load_complex(out_ptr, offs)
+            if OUT_SIGN > 0:
                 res_r += out_r
                 res_i += out_i
-            else:  # the term before the previous one of the recurrence
+            else:
                 res_r -= out_r
                 res_i -= out_i
-        tl.store(out_offs, tl.join(res_r, res_i))
+        _store_complex(out_ptr, offs, res_r, res_i)
+        return res_r, res_i
+
+    @triton.jit
+    def _low_pass_kernel(  # type: ignore[no-untyped-def]
+        x_ptr,
+        out_ptr,
+        diag_ptr,
+        tab_ptr,
+        s_ptr,
+        acc_ptr,
+        c_ptr,
+        NQUBITS: tl.constexpr,
+        FIRST: tl.constexpr,
+        OUT_SIGN: tl.constexpr,
+        ACC: tl.constexpr,
+        COMPLEX: tl.constexpr,
+        NOISE: tl.constexpr,
+        WIDE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """
+        The pass of the diagonal and of the qubits FIRST ≤ n < NQUBITS, the low
+        bits (all of them for a single pass, see "Cache blocking" in the module
+        docstring), with the blocks in the order of `_offsets`: r = s·(H' x), stored
+        in out as set by OUT_SIGN (see `_store_scaled`). With ACC, also
+        acc += c·out with the new out (last pass of the Chebyshev recurrence), c
+        being read from c_ptr like s; acc_ptr and c_ptr are not read otherwise.
+
+        Complex tensors are passed as interleaved float64 (see `_load_complex`).
+        diag: full diagonal of H from `_diagonal_kernel`, complex only when NOISE.
+        tab: 8 float64 per qubit n, (d0, d1, f0, f1) as (re, im) pairs: f_b multiplies
+            x[k ^ bit_n] when bit_n(k) = b. Without COMPLEX, f0 = f1 is real.
+
+        Args:
+            x_ptr: pointer to the data for the state vector
+            out_ptr: pointer to the output vector
+            diag_ptr: pointer to the diagonal of the hamiltonian
+            tab_ptr: pointer to a tensor packing the hamiltonian parameters
+            s_ptr: pointer to the scalar s
+            acc_ptr: pointer to the accumulator of the recurrence
+            c_ptr: pointer to the scalar c
+        """
+        offs = _offsets(BLOCK, WIDE)  # the indices of out this program operates on
+
+        # apply the diagonal to the block of x of this program
+        xr, xi = _load_complex(x_ptr, offs)
+        if NOISE:  # diagonal is complex, so handle both real and imag parts
+            dr, di = _load_complex(diag_ptr, offs)
+            hr = dr * xr - di * xi
+            hi = dr * xi + di * xr
+        else:  # diag is real. The branch is chosen at compile time by the jit
+            d = tl.load(diag_ptr + offs)
+            hr = d * xr
+            hi = d * xi
+
+        hr, hi = _add_flip_terms(
+            x_ptr, tab_ptr, offs, hr, hi, NQUBITS, FIRST, NQUBITS, COMPLEX
+        )
+        res_r, res_i = _store_scaled(out_ptr, offs, hr, hi, s_ptr, OUT_SIGN)
 
         if ACC:  # acc += c·out
             c_r = tl.load(c_ptr)
             c_i = tl.load(c_ptr + 1)
-            acc_offs = acc_ptr + 2 * offs[:, None] + pair[None, :]
-            acc_r, acc_i = tl.split(tl.load(acc_offs))
+            acc_r, acc_i = _load_complex(acc_ptr, offs)
             acc_r += c_r * res_r - c_i * res_i
             acc_i += c_r * res_i + c_i * res_r
-            tl.store(acc_offs, tl.join(acc_r, acc_i))
+            _store_complex(acc_ptr, offs, acc_r, acc_i)
+
+    @triton.jit
+    def _high_pass_kernel(  # type: ignore[no-untyped-def]
+        x_ptr,
+        out_ptr,
+        tab_ptr,
+        s_ptr,
+        NQUBITS: tl.constexpr,
+        HIGH: tl.constexpr,
+        OUT_SIGN: tl.constexpr,
+        COMPLEX: tl.constexpr,
+        WIDE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """
+        The pass of the HIGH leading qubits 0 ≤ n < HIGH, when they are left to a
+        pass of their own (see "Cache blocking" in the module docstring), with the
+        blocks in the order of `_high_pass_offsets`: r = s·(H' x), stored in out as
+        set by OUT_SIGN (see `_store_scaled`). Arguments as in `_low_pass_kernel`.
+        """
+        offs = _high_pass_offsets(NQUBITS, HIGH, WIDE, BLOCK)
+        hr = tl.zeros([BLOCK], dtype=tl.float64)
+        hi = tl.zeros([BLOCK], dtype=tl.float64)
+        hr, hi = _add_flip_terms(x_ptr, tab_ptr, offs, hr, hi, NQUBITS, 0, HIGH, COMPLEX)
+        _store_scaled(out_ptr, offs, hr, hi, s_ptr, OUT_SIGN)
 
     @triton.jit
     def _add_kernel(x_ptr, y_ptr, out_ptr, BLOCK: tl.constexpr):  # type: ignore[no-untyped-def]
@@ -455,7 +525,10 @@ def _apply(
     """
     x = x.contiguous()
     out = torch.empty_like(x)
-    _run_passes(x, out, diag, table, factor, is_complex)
+    high = _high_qubits(_nqubits(x, diag, table), False)
+    _low_pass(x, out, diag, table, factor, is_complex, first=high, out_sign=0)
+    if high > 0:  # the leading bits, added to the result of the low pass
+        _high_pass(x, out, table, factor, is_complex, high, out_sign=1)
     return out
 
 
@@ -478,65 +551,105 @@ def _recurrence_step(
     # written in place, so a contiguous copy would not do
     assert cur.is_contiguous() and prev.is_contiguous() and acc.is_contiguous()
     assert cur.shape == prev.shape == acc.shape
-    _run_passes(cur, prev, diag, table, factor, is_complex, acc, coef)
+    high = _high_qubits(_nqubits(cur, diag, table), True)
+    # the leading bits first, so that the low pass carries the accumulator (see
+    # "Chebyshev recurrence" in the module docstring)
+    if high > 0:
+        _high_pass(cur, prev, table, factor, is_complex, high, out_sign=-1)
+    _low_pass(
+        cur,
+        prev,
+        diag,
+        table,
+        factor,
+        is_complex,
+        first=high,
+        out_sign=1 if high > 0 else -1,
+        acc=acc,
+        coef=coef,
+    )
 
 
-def _run_passes(
+def _nqubits(x: torch.Tensor, diag: torch.Tensor, table: torch.Tensor) -> int:
+    """Number of qubits of the state `x`, checking that `diag` and `table` match."""
+    assert len(x.shape) == 1
+    assert x.shape == diag.shape
+    nqubits = x.numel().bit_length() - 1
+    assert table.shape[0] // 8 == nqubits
+    return nqubits
+
+
+def _low_pass(
     x: torch.Tensor,
     out: torch.Tensor,
     diag: torch.Tensor,
     table: torch.Tensor,
     factor: torch.Tensor,
     is_complex: bool,
+    first: int,
+    out_sign: int,
     acc: torch.Tensor | None = None,
     coef: torch.Tensor | None = None,
 ) -> None:
     """
-    Launch the pass(es) of `_apply_kernel`: out = factor·(H x) without `acc`, and
-    the recurrence step out ← factor·(H x) - out, acc ← acc + coef·out with it.
+    Launch `_low_pass_kernel`: the diagonal and the qubits first ≤ n < N, combined
+    with out as set by `out_sign`; with `acc`, also acc ← acc + coef·out.
     """
-    assert len(x.shape) == 1
-    assert x.shape == diag.shape
     nqubits = x.numel().bit_length() - 1
-    assert table.shape[0] // 8 == nqubits
-    noise = diag.is_complex()
     block = _block(nqubits)
-    recurrence = acc is not None
-    assert recurrence == (coef is not None)
-    high = _high_qubits(nqubits, recurrence)
-    assert high == 0 or 2 ** (nqubits - high) >= block  # that pass permutes whole blocks
-    # (first qubit, stop qubit, leading bits of the column order, with the diagonal)
-    passes = [(high, nqubits, 0, True)]
-    if high > 0:
-        # the leading bits: after the diagonal for out = s·(H x), first for the recurrence
-        passes.insert(0 if recurrence else 1, (0, high, high, False))
+    noise = diag.is_complex()
     out_view = torch.view_as_real(out)
     factor_view = torch.view_as_real(factor)
-    # placeholders without the recurrence: the kernel does not read them
-    acc_view = torch.view_as_real(acc) if acc is not None else out_view
-    coef_view = torch.view_as_real(coef) if coef is not None else factor_view
-    for index, (first, stop, columns, with_diag) in enumerate(passes):
-        _apply_kernel[(x.numel() // block,)](
-            torch.view_as_real(x),  # split real and imaginary parts with a separate index
-            out_view,
-            torch.view_as_real(diag) if noise else diag,
-            table,
-            factor_view,
-            acc_view,
-            coef_view,
-            NQUBITS=nqubits,
-            FIRST=first,
-            STOP=stop,
-            COLUMNS=columns,
-            DIAG=with_diag,
-            PREV=1 if index > 0 else (-1 if recurrence else 0),
-            ACC=recurrence and index == len(passes) - 1,
-            COMPLEX=is_complex,
-            NOISE=noise,
-            WIDE=nqubits >= WIDE_QUBITS,
-            BLOCK=block,
-            num_warps=_warps(block),
-        )
+    _low_pass_kernel[(x.numel() // block,)](
+        torch.view_as_real(x),  # split real and imaginary parts with a separate index
+        out_view,
+        torch.view_as_real(diag) if noise else diag,
+        table,
+        factor_view,
+        # placeholders without the recurrence: the kernel does not read them
+        torch.view_as_real(acc) if acc is not None else out_view,
+        torch.view_as_real(coef) if coef is not None else factor_view,
+        NQUBITS=nqubits,
+        FIRST=first,
+        OUT_SIGN=out_sign,
+        ACC=acc is not None,
+        COMPLEX=is_complex,
+        NOISE=noise,
+        WIDE=nqubits >= WIDE_QUBITS,
+        BLOCK=block,
+        num_warps=_warps(block),
+    )
+
+
+def _high_pass(
+    x: torch.Tensor,
+    out: torch.Tensor,
+    table: torch.Tensor,
+    factor: torch.Tensor,
+    is_complex: bool,
+    high: int,
+    out_sign: int,
+) -> None:
+    """
+    Launch `_high_pass_kernel`: the `high` leading qubits, combined with out as set
+    by `out_sign`.
+    """
+    nqubits = x.numel().bit_length() - 1
+    block = _block(nqubits)
+    assert 2 ** (nqubits - high) >= block  # the pass permutes whole blocks
+    _high_pass_kernel[(x.numel() // block,)](
+        torch.view_as_real(x),
+        torch.view_as_real(out),
+        table,
+        torch.view_as_real(factor),
+        NQUBITS=nqubits,
+        HIGH=high,
+        OUT_SIGN=out_sign,
+        COMPLEX=is_complex,
+        WIDE=nqubits >= WIDE_QUBITS,
+        BLOCK=block,
+        num_warps=_warps(block),
+    )
 
 
 class FusedRydbergHamiltonian(RydbergHamiltonian):
