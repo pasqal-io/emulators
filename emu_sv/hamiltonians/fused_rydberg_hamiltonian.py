@@ -286,7 +286,7 @@ if triton is not None:  # noqa: C901 (the compile-time branches of the kernels)
         is the leading bit), with b = bit_n(offs) and f_b(n) read from tab (see
         `_apply`). This does a part of all the index_add_ operations of
         `RydbergHamiltonian.__mul__` in a loop on the device. The part it does is
-        those adresses in offs.
+        those addresses in offs.
         """
         for n in tl.static_range(FIRST, STOP):
             # x[j] ends up in out[offs] under the action of the n-th term
