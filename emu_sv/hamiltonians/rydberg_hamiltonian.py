@@ -2,6 +2,7 @@ import math
 from typing import Callable
 
 import torch
+from emu_base.math.chebyshev_exp import ChebyshevStep
 from emu_sv.state_vector import StateVector
 
 
@@ -114,6 +115,13 @@ class RydbergHamiltonian:
     def make_op(self, factor: complex) -> Callable[[torch.Tensor], torch.Tensor]:
         """Return the operator x ↦ factor·(H x), e.g. -i dt H for `krylov_exp`."""
         return lambda x: (self * x).mul_(factor)
+
+    def make_chebyshev_step(self, factor: complex) -> ChebyshevStep | None:
+        """
+        An in-place recurrence step for `chebyshev_exp` with `make_op(factor)`, or
+        None if there is none: `chebyshev_exp` then uses the operator alone.
+        """
+        return None
 
     def __mul__(self, vec: torch.Tensor) -> torch.Tensor:
         """

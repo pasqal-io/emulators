@@ -118,8 +118,9 @@ def test_exp_chebyshev_coefficients_tiny_alpha(
 @pytest.mark.parametrize("alpha", [1e-10, 3e-6, 0.5, 7.3, 50.0, -7.3])
 @pytest.mark.parametrize("tolerance", [1e-6, 1e-9])
 @pytest.mark.parametrize("widening", [0.0, 0.3])
+@pytest.mark.parametrize("with_step", [False, True])
 def test_chebyshev_exp_matches_matrix_exp(
-    alpha: float, tolerance: float, widening: float
+    alpha: float, tolerance: float, widening: float, with_step: bool
 ) -> None:
     """
     phase * sum_k c_k T_k(op / 2) v, for op = 2 (h - c) / r, against the same truncated
@@ -128,6 +129,7 @@ def test_chebyshev_exp_matches_matrix_exp(
     widening = 0: bounds at the extreme eigenvalues (worst case for the rounding of the
     recurrence); widening > 0: loose, off-centre bounds as given by Gershgorin.
     alpha = 1e-10 gives K = 0 (op never applied), alpha = 3e-6 gives K = 1.
+    with_step: the terms from T_3 are computed by an in-place recurrence step.
     """
     torch.manual_seed(1337)
     dim = 16
@@ -179,9 +181,22 @@ def test_chebyshev_exp_matches_matrix_exp(
     )
     norm = v.norm().item()
 
-    out = chebyshev_exp(op, v, alpha, phase, tolerance)
+    def step_in_place(
+        cur: torch.Tensor, prev: torch.Tensor, acc: torch.Tensor, coef: torch.Tensor
+    ) -> None:
+        assert coef.shape == (1,) and coef.dtype == acc.dtype
+        assert prev.data_ptr() != v.data_ptr()  # never the input
+        prev.neg_().add_(m @ cur)
+        acc.add_(coef * prev)
 
-    assert op.call_count == K  # one application of op per term T_1 ... T_K
+    step = Mock(side_effect=step_in_place) if with_step else None
+    out = chebyshev_exp(op, v, alpha, phase, tolerance, step=step)
+
+    if step is None:
+        assert op.call_count == K  # one application of op per term T_1 ... T_K
+    else:  # T_1 and T_2 by op (the term before T_2 is the input), the rest in place
+        assert op.call_count == min(K, 2)
+        assert step.call_count == max(K - 2, 0)
     assert torch.equal(v, v_copy)  # input not written
     assert out.data_ptr() != v.data_ptr()  # a new tensor, never v itself
     torch.testing.assert_close(
