@@ -36,6 +36,16 @@ from emu_sv.time_evolution.steppers import JUMP_TIME_TOLERANCE_FRACTION
 _TIME_CONVERSION_COEFF = 0.001  # Omega and delta are given in rad/μs, dt in ns
 
 
+def _hamiltonian_type(
+    device: torch.device, n: int
+) -> type[FusedRydbergHamiltonian] | type[RydbergHamiltonian]:
+    return (
+        FusedRydbergHamiltonian
+        if FusedRydbergHamiltonian.is_available(device, n)
+        else RydbergHamiltonian
+    )
+
+
 class Statistics(Observable):
     def __init__(
         self,
@@ -106,7 +116,7 @@ class SVBackendImpl:
     operator applications that grows sublinearly with the step at small steps.
     """
 
-    well_prepared_qubits_filter: typing.Optional[torch.Tensor]
+    good_qubits: list[int] | None
 
     def __init__(self, config: SVConfig, data: SequenceData):
         self.pulser_lindblads = data.lindblad_ops
@@ -123,8 +133,20 @@ class SVBackendImpl:
         self.delta = data.delta
         self.phi = data.phi
         self.nsteps = data.omega.shape[0]
+        # in init_dark_qubits, omega will be truncated to exclude bad atoms
         self.nqubits = data.omega.shape[1]
         self.interaction_matrix = data.interaction_matrix
+
+        if config.initial_state is not None:
+            if data.state_prep_error > 0.0:
+                raise NotImplementedError(
+                    "Initial state and state preparation error can not be together."
+                )
+            if config.initial_state.n_qudits != self.nqubits:
+                raise ValueError(
+                    "Mismatch in number of atoms: initial state has "
+                    f"{config.initial_state.n_qudits} and the sequence has {self.nqubits}"
+                )
 
         requested_gpu = self._config.gpu
         if requested_gpu is None:
@@ -132,6 +154,8 @@ class SVBackendImpl:
 
         self.resolved_gpu = requested_gpu
 
+        self.use_density_matrix = use_density_matrix
+        self.init_dark_qubits()
         self.init_initial_state(config, state_type)
 
         # the Hamiltonian is a RydbergLindbladian for density matrices, and for state
@@ -149,19 +173,11 @@ class SVBackendImpl:
             timestep_count=self.nsteps,
         )
         self._current_H: None | RydbergLindbladian | RydbergHamiltonian = None
-        if self._config.initial_state is not None and (
-            self._config.initial_state.n_qudits != self.nqubits
-        ):
-            raise ValueError(
-                "Mismatch in number of atoms: initial state has "
-                f"{self._config.initial_state.n_qudits} and the sequence has {self.nqubits}"
-            )
-        self.init_dark_qubits()
 
-        if self._config.initial_state is not None and self._data.state_prep_error > 0.0:
-            raise NotImplementedError(
-                "Initial state and state preparation error can not be together."
-            )
+    @property
+    def n_simulated(self) -> int:
+        """The number of simulated qubits: all but the bad atoms."""
+        return self.omega.shape[1]
 
     def init_initial_state(self, config: SVConfig, state_type: typing.Type) -> None:
         self.state: DensityMatrix | StateVector
@@ -181,16 +197,11 @@ class SVBackendImpl:
             assert isinstance(config_state, state_type)
             self.state = state_type(config_state.data.clone(), gpu=self.resolved_gpu)
         else:
-            self.state = state_type.make(self.nqubits, gpu=self.resolved_gpu)
+            self.state = state_type.make(self.n_simulated, gpu=self.resolved_gpu)
 
     def init_stepper(self, use_density_matrix: bool) -> BaseStepper:
         max_krylov_dim = self._config.max_krylov_dim
-        hamiltonian_type = (
-            FusedRydbergHamiltonian
-            if not use_density_matrix
-            and FusedRydbergHamiltonian.is_available(self.state.data.device, self.nqubits)
-            else RydbergHamiltonian
-        )
+        hamiltonian_type = _hamiltonian_type(self.state.data.device, self.n_simulated)
         exponentiator = self.init_exponentiator(use_density_matrix)
         if use_density_matrix:
             return EvolveDensityMatrix(exponentiator, max_krylov_dim)
@@ -227,40 +238,42 @@ class SVBackendImpl:
         return Lanczos(self._config.max_krylov_dim)
 
     def init_dark_qubits(self) -> None:
-        if self._data.state_prep_error > 0.0:
-            self.well_prepared_qubits_filter = torch.tensor(self._data.bad_atoms)
-        else:
-            self.well_prepared_qubits_filter = None
+        """
+        Leave the bad atoms (state preparation errors) out of the simulated system:
+        they stay in the ground state, with no drive, interaction or noise acting on
+        them. Each bad atom halves the size of a state vector, and quarters that of a
+        density matrix during the evolution.
+        The observables get the state and Hamiltonian of all the atoms
+        (see `_full_state_and_hamiltonian`).
+        """
+        if self._data.state_prep_error == 0.0 or not any(self._data.bad_atoms):
+            self.good_qubits = None
+            return
+        good = [i for i, bad in enumerate(self._data.bad_atoms) if not bad]
+        self.good_qubits = good
 
-        if self.well_prepared_qubits_filter is not None:
+        self.omega = self.omega[:, good]
+        self.delta = self.delta[:, good]
+        self.phi = self.phi[:, good]
 
-            original = self.interaction_matrix
+        original = self.interaction_matrix
+        # The reduced matrix is built once per matrix object `original` returns
+        # (it returns the same object as long as its content is the same), so
+        # that this callable does too: `fused_intervals` relies on it.
+        cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
-            indices = torch.where(self.well_prepared_qubits_filter)[0]
+        def interaction_matrix(t: float) -> torch.Tensor:
+            mat = original(t)
+            cached = cache.get(id(mat))
+            if cached is not None and cached[0] is mat:
+                return cached[1]
+            reduced = mat[:, good][:, :, good]
+            if len(cache) >= 4:  # bounded, in case `original` makes new tensors
+                del cache[next(iter(cache))]
+            cache[id(mat)] = (mat, reduced)  # keeping `mat` alive pins its id
+            return reduced
 
-            # The masked matrix is built once per matrix object `original` returns
-            # (it returns the same object as long as its content is the same), so
-            # that this callable does too: `fused_intervals` relies on it.
-            cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-
-            def interaction_matrix(t: float) -> torch.Tensor:
-                mat = original(t)
-                cached = cache.get(id(mat))
-                if cached is not None and cached[0] is mat:
-                    return cached[1]
-                masked = mat.clone()
-                masked[:, indices] = 0.0
-                masked[:, :, indices] = 0.0
-                if len(cache) >= 4:  # bounded, in case `original` makes new tensors
-                    del cache[next(iter(cache))]
-                cache[id(mat)] = (mat, masked)  # keeping `mat` alive pins its id
-                return masked
-
-            self.interaction_matrix = interaction_matrix
-
-            self.omega[:, self.well_prepared_qubits_filter] = 0.0
-            self.delta[:, self.well_prepared_qubits_filter] = 0.0
-            self.phi[:, self.well_prepared_qubits_filter] = 0.0
+        self.interaction_matrix = interaction_matrix
 
     def step(self, start: int, end: int) -> None:
         """One step of the evolution, from time index `start` to `end`"""
@@ -280,6 +293,8 @@ class SVBackendImpl:
         which `fused_intervals` guarantees is the same for every step in it.
         """
         self._current_H = None  # save a bit of memory
+        if self.n_simulated == 0:
+            return  # all atoms are bad: nothing evolves
         self.state.data, self._current_H = self.stepper.apply(
             dt * _TIME_CONVERSION_COEFF,
             self.omega[start],
@@ -351,25 +366,102 @@ class SVBackendImpl:
             state = (1 / norm.item()) * self.state
         else:
             state = self.state
-        if not self._current_H:
-            self._current_H = self.stepper.get_hamiltonian(
-                omegas=self.omega[0],
-                deltas=self.delta[0],
-                phis=self.phi[0],
-                pulser_lindblads=self.pulser_lindblads,
-                interaction_matrix=self.interaction_matrix(
-                    self._midpoint(step_idx, step_idx + 1)
-                )[0],
-                device=state.data.device,
-            )
+        hamiltonian: RydbergLindbladian | RydbergHamiltonian
+        if self.good_qubits is not None:
+            state, hamiltonian = self._full_state_and_hamiltonian(state, step_idx)
+        else:
+            if not self._current_H:
+                self._current_H = self.stepper.get_hamiltonian(
+                    omegas=self.omega[0],
+                    deltas=self.delta[0],
+                    phis=self.phi[0],
+                    pulser_lindblads=self.pulser_lindblads,
+                    interaction_matrix=self.interaction_matrix(
+                        self._midpoint(step_idx, step_idx + 1)
+                    )[0],
+                    device=state.data.device,
+                )
+            hamiltonian = self._current_H
         for callback in callbacks_for_current_time_step:
             callback(
                 self._config,
                 norm_time,
                 state,
-                self._current_H,  # type: ignore[arg-type]
+                hamiltonian,  # type: ignore[arg-type]
                 self.results,
             )
+
+    def _full_state_and_hamiltonian(
+        self, state: DensityMatrix | StateVector, step_idx: int
+    ) -> tuple[DensityMatrix | StateVector, RydbergLindbladian | RydbergHamiltonian]:
+        """
+        The state and Hamiltonian of all the atoms at time index `step_idx`, from those
+        of the simulated ones (see `init_dark_qubits`): the bad atoms are in the ground
+        state, with no drive or interaction. Both take O(size of the state) to build.
+        """
+        assert self.good_qubits is not None
+        n_total, good = self.nqubits, self.good_qubits
+        good_set = set(good)
+        device = state.data.device
+
+        # the simulated qubits in the axes of the full state, ground (0) for the others
+        index = tuple(slice(None) if q in good_set else 0 for q in range(n_total))
+        if isinstance(state, DensityMatrix):
+            full = torch.zeros(
+                (2**n_total, 2**n_total), dtype=state.data.dtype, device=device
+            )
+            full.view([2] * 2 * n_total)[index + index] = state.data.view(
+                [2] * 2 * len(good)
+            )
+        else:
+            full = torch.zeros(2**n_total, dtype=state.data.dtype, device=device)
+            full.view([2] * n_total)[index] = state.data.view([2] * len(good))
+        full_state = type(state)(full, gpu=full.is_cuda)
+
+        # the Hamiltonian of the step that ends at `step_idx`, as the stepper gives it
+        step = max(step_idx - 1, 0)
+        reduced_matrix = self.interaction_matrix(self._midpoint(step, step + 1))[0]
+        good_idx = torch.tensor(good, dtype=torch.long)
+
+        def full_vector(reduced: torch.Tensor) -> torch.Tensor:
+            vector = torch.zeros(n_total, dtype=reduced.dtype, device=reduced.device)
+            vector[good_idx] = reduced
+            return vector
+
+        omegas = full_vector(self.omega[step])
+        deltas = full_vector(self.delta[step])
+        phis = full_vector(self.phi[step])
+        matrix = torch.zeros(
+            (n_total, n_total), dtype=reduced_matrix.dtype, device=reduced_matrix.device
+        )
+        matrix[good_idx[:, None], good_idx] = reduced_matrix
+
+        hamiltonian: RydbergLindbladian | RydbergHamiltonian
+        if self.use_density_matrix:
+            hamiltonian = RydbergLindbladian(
+                omegas=omegas,
+                deltas=deltas,
+                phis=phis,
+                pulser_lindblads=self.pulser_lindblads,
+                interaction_matrix=matrix,
+                device=device,
+            )
+        else:
+            # The bad atoms do not interact: the interaction part of the diagonal is
+            # that of the simulated qubits, whatever the state of the bad atoms.
+            diag = self.stepper.interaction_diagonal(reduced_matrix, device)
+            shape = [2 if q in good_set else 1 for q in range(n_total)]
+            hamiltonian_type = _hamiltonian_type(device, n_total)
+            hamiltonian = hamiltonian_type(
+                omegas=omegas,
+                deltas=deltas,
+                phis=phis,
+                interaction_matrix=matrix,
+                device=device,
+                noise=None,
+                interaction_diag=diag.view(shape).expand([2] * n_total).reshape(-1),
+            )
+        return full_state, hamiltonian
 
     def _save_statistics(self, step_idx: int) -> None:
         norm_time = self.target_times[step_idx] / self.target_times[-1]

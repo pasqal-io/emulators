@@ -622,6 +622,35 @@ def test_initial_state_copy() -> None:
     )
 
 
+@pytest.mark.parametrize("from_amplitudes", [False, True])
+def test_initial_state_that_cannot_be_reordered(from_amplitudes: bool, capsys) -> None:
+    # "b" sits between "a" and "c", so the optimal qubit ordering is not trivial
+    reg = pulser.Register({"a": (0, 0), "c": (14, 0), "b": (7, 0)})
+    seq = pulser.Sequence(reg, pulser.MockDevice)
+    seq.declare_channel("ising_global", "rydberg_global")
+    seq.add(pulser.Pulse.ConstantPulse(100, 0.0, 0.0, 0.0), "ising_global")
+
+    # |rgg> (g at index 0, r at index 1) cannot be turned back into amplitudes
+    r = torch.tensor([0.0, 1.0], dtype=dtype).reshape(1, 2, 1)
+    g = torch.tensor([1.0, 0.0], dtype=dtype).reshape(1, 2, 1)
+    if from_amplitudes:
+        # created from amplitudes, then modified in place
+        state = MPS.from_state_amplitudes(eigenstates=("r", "g"), amplitudes={"ggg": 1.0})
+        state.factors[0] = r
+    else:
+        state = MPS([r, g, g], eigenstates=("r", "g"))
+
+    config = MPSConfig(
+        observables=[Occupation(evaluation_times=[1.0])], initial_state=state
+    )
+    results = MPSBackend(seq, config=config).run()
+    out, _ = capsys.readouterr()
+    assert "using `optimize_qubit_ordering = False` instead." in out
+    assert torch.allclose(
+        results.occupation[-1], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64)
+    )
+
+
 @pytest.mark.usefixtures("restore_rng_state")
 def test_end_to_end_afm_ring_with_noise() -> None:
     torch.manual_seed(seed)
@@ -842,6 +871,7 @@ def test_autosave(tmp_path, monkeypatch) -> None:
 
     evaluation_times = [1.0 / 30.0, 1.0 / 3.0, 0.5]
     energy = Energy(evaluation_times=evaluation_times)
+    occupation = Occupation(evaluation_times=evaluation_times)
 
     save_simulation_original = MPSBackendImpl.save_simulation
     save_file = None
@@ -869,7 +899,9 @@ def test_autosave(tmp_path, monkeypatch) -> None:
         save_simulation_mock.side_effect = save_simulation_mock_side_effect
 
         with pytest.raises(Exception) as e:
-            MPSBackend(seq, config=MPSConfig(observables=[energy], autosave_dt=600)).run()
+            MPSBackend(
+                seq, config=MPSConfig(observables=[energy, occupation], autosave_dt=600)
+            ).run()
 
         assert str(e.value) == "Process killed!"
 
@@ -879,13 +911,19 @@ def test_autosave(tmp_path, monkeypatch) -> None:
     assert not save_file.is_file()
 
     results_expected = MPSBackend(
-        seq, config=MPSConfig(observables=[energy], autosave_dt=600)
+        seq, config=MPSConfig(observables=[energy, occupation], autosave_dt=600)
     ).run()
 
+    # the register is reordered internally, so this checks resume() undoes it
+    assert results_after_resume.atom_order == results_expected.atom_order
     for t in evaluation_times:
         assert torch.allclose(
             results_after_resume.get_result("energy", t),
             results_expected.get_result("energy", t),
+        )
+        assert torch.allclose(
+            results_after_resume.get_result("occupation", t),
+            results_expected.get_result("occupation", t),
         )
 
 

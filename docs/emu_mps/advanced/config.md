@@ -108,7 +108,7 @@ mpsconfig = MPSConfig(gpu=True, ...)
 
 The `optimize_qubit_ordering` parameter enables the reordering of qubits in the register. This can be useful in cases where the initial qubit ordering (chosen by the user or by Pulser) is not optimal. In such cases, setting `optimize_qubit_ordering = True` re-orders the qubits more efficiently, which has been shown to improve performance and accuracy. The default value is `True`.
 
-**Note:** this option (`True`) is not compatible with certain features, such as using a user-provided initial state or the StateResult observable. In this case the option will be changed to `False` automatically after throwing a warning message.
+**Note:** this option (`True`) is not compatible with certain features, such as the StateResult observable. In this case the option will be changed to `False` automatically after throwing a warning message. A user-provided initial state can only be reordered if it was created with `from_state_amplitudes()` and not modified afterwards; otherwise the qubit ordering is left unchanged for that run, after a warning message.
 
 ## log_level
 
