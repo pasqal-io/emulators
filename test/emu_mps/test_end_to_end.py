@@ -1434,3 +1434,33 @@ def test_bad_qubit_reordering():
         torch.tensor([0.3166, 0.0000, 0.3166], dtype=torch.float64),
         atol=1e-4,
     )
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.skipif(DEVICE_COUNT == 0, reason="Requires a GPU")
+@pytest.mark.parametrize("noise_model", [None, pulser.NoiseModel(dephasing_rate=0.1)])
+def test_observables_returned_on_cpu(
+    noise_model: pulser.NoiseModel | None,
+) -> None:
+    register = pulser.Register.from_coordinates([(0, 0), (6, 0)], prefix="q")
+    seq = pulser.Sequence(register, pulser.MockDevice)
+    seq.declare_channel("ch", "rydberg_global")
+    seq.add(pulser.Pulse.ConstantPulse(100, 1.0, 0.0, 0.0), "ch")
+    state = MPS.from_state_amplitudes(eigenstates=("r", "g"), amplitudes={"gg": 1.0})
+    observables = [
+        Fidelity(state),
+        Energy(),
+        EnergyVariance(),
+        EnergySecondMoment(),
+        Occupation(),
+        CorrelationMatrix(),
+    ]
+    config = MPSConfig(observables=observables, noise_model=noise_model, gpu=True)
+    results = MPSBackend(seq, config=config).run()
+
+    not_on_cpu = [
+        obs.tag
+        for obs in observables
+        if results.get_result(obs, 1.0).device.type != "cpu"
+    ]
+    assert not_on_cpu == []

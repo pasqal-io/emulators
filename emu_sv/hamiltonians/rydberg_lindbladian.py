@@ -230,4 +230,4 @@ class RydbergLindbladian:
         en = (self.h_eff(state.data)).trace()
 
         assert torch.allclose(en.imag, torch.zeros_like(en.imag), atol=1e-8)
-        return en.real
+        return en.real.cpu()

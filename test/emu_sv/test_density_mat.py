@@ -71,7 +71,7 @@ def test_overlap():
 
     assert torch.allclose(
         dense_matrix.overlap(base_state),
-        torch.tensor(0.035517495, dtype=dtype, device=device),
+        torch.tensor(0.035517495, dtype=dtype),
     )
 
 
