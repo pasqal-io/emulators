@@ -296,4 +296,5 @@ class RydbergHamiltonian:
         en = torch.vdot(state.data, self * state.data)
         if self.noise is None:
             assert torch.allclose(en.imag, torch.zeros_like(en.imag), atol=1e-8)
-        return en.real  # if there is lindblad noise, there is non-zero imaginary part.
+        # If there is Lindblad noise, there is a non-zero imaginary part.
+        return en.real.cpu()

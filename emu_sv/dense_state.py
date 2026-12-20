@@ -144,7 +144,7 @@ class DenseState(State[complex, torch.Tensor]):
         if l_data.dim() == 1:
             overlap = torch.abs(overlap) ** 2
 
-        return overlap
+        return overlap.cpu()
 
     @staticmethod
     def _build_state_vector(

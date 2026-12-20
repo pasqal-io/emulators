@@ -18,8 +18,10 @@ def test_inner_and_overlap() -> None:
 
     overlap1 = state1.overlap(state2)  # testing overlap
     overlap2 = state2.overlap(state1)
-    expected = torch.tensor([1.0], dtype=dtype, device=state1.data.device)
+    expected = torch.tensor([1.0], dtype=dtype)
 
+    assert overlap1.device.type == "cpu"
+    assert overlap2.device.type == "cpu"
     assert torch.allclose(overlap1, expected)
     assert torch.allclose(overlap2, expected)
 
