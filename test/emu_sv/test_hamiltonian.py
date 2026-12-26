@@ -421,3 +421,66 @@ def test_fused_kernel_matches_torch(
     assert ham_grad.make_chebyshev_step(-0.3j) is None
     with torch.no_grad():
         assert ham_grad._use_kernel(state.requires_grad)
+
+
+_fused_available = torch.cuda.is_available() and fused.triton is not None
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize(
+    "ham_type, N",
+    [(RydbergHamiltonian, 3), (RydbergHamiltonian, 5)]
+    + [
+        pytest.param(
+            FusedRydbergHamiltonian,
+            n,
+            marks=pytest.mark.skipif(not _fused_available, reason="needs CUDA, Triton"),
+        )
+        for n in [4, 8, 12]  # 12: several programs per row
+    ],
+)
+@pytest.mark.parametrize("with_phase", [False, True])
+@pytest.mark.parametrize("with_noise", [False, True])
+def test_block_matches_rows(
+    ham_type: type[RydbergHamiltonian], N: int, with_phase: bool, with_noise: bool
+) -> None:
+    """A block of R rows, each with its own Ω, Δ, ϕ and interactions, is R Hamiltonians."""
+    torch.manual_seed(1337)
+    dev = "cuda" if ham_type is FusedRydbergHamiltonian else device
+    R = 3
+    noise = (
+        torch.tensor([[-0.1j, 0.2 + 0.1j], [0.3j, -0.4j]], dtype=dtype, device=dev)
+        if with_noise
+        else None
+    )
+    omegas = torch.randn(R, N, dtype=torch.float64, device=dev)
+    deltas = torch.randn(R, N, dtype=torch.float64, device=dev)
+    phis = torch.randn(R, N, dtype=torch.float64, device=dev) * with_phase
+    matrices = torch.stack([randn_interaction_matrix(N) for _ in range(R)]).to(dev)
+    rows = [
+        ham_type(omegas[r], deltas[r], phis[r], matrices[r], dev, noise) for r in range(R)
+    ]
+    block = ham_type(
+        omegas,
+        deltas,
+        phis,
+        matrices,
+        dev,
+        noise,
+        torch.stack([row.interaction_diag for row in rows]),
+    )
+    state = torch.randn(R, 2**N, dtype=dtype, device=dev)
+    expected = torch.stack([row * state[r] for r, row in enumerate(rows)])
+    assert torch.allclose(block * state, expected, atol=1e-12)
+    assert torch.allclose(block.make_op(-0.3j)(state), -0.3j * expected, atol=1e-12)
+
+    d, lower, upper, radius, im_lower, im_upper = block.spectral_bounds()
+    for r, row in enumerate(rows):
+        row_d, row_lower, row_upper, row_radius, *row_im = row.spectral_bounds()
+        assert torch.allclose(d[r], row_d, atol=1e-12)
+        assert lower <= row_lower and row_upper <= upper and row_radius <= radius
+        assert (im_lower, im_upper) == pytest.approx(row_im)
+    shift = 0.7 - 0.2j if with_noise else 0.7
+    assert torch.allclose(
+        block.shifted(shift, d) * state, expected - shift * state, atol=1e-12
+    )
