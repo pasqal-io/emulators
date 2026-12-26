@@ -83,8 +83,8 @@ def exp_chebyshev_coefficients(
 def chebyshev_exp(
     op: Callable[[torch.Tensor], torch.Tensor],
     v: torch.Tensor,
-    alpha: float,
-    phase: complex,
+    alpha: float | torch.Tensor,
+    phase: complex | torch.Tensor,
     tolerance: float,
     rho: float = 1.0,
     step: ChebyshevStep | None = None,
@@ -113,14 +113,36 @@ def chebyshev_exp(
     same number of oscillations as exp(ikx), so it needs at least alpha. For ρ > 1,
     ‖Tₖ(A)‖ can reach ρᵏ and amplifies roundoff by up to ρᴷ: the caller must keep
     K·ln ρ moderate by splitting the step (see `CHEBYSHEV_MAX_LOG_GROWTH` in emu-sv).
+    For a block of R vectors v of shape (R, d), `alpha` and `phase` may be tensors of
+    shape (R, 1), one per row: the vectors Tₖ(A)v are the same whatever α, only their
+    weights differ, so each row gets its own, padded with zeros to the longest series.
+    `step` takes a single weight, so it cannot be given then.
     """
-    coefs = [phase * c for c in exp_chebyshev_coefficients(alpha, tolerance, rho)]
+    coefs: list[complex | torch.Tensor] | torch.Tensor
+    if isinstance(alpha, torch.Tensor):
+        assert step is None
+        alphas = alpha.view(-1).tolist()
+        # rows often share their α (e.g. all at the start of a step): compute each once
+        unique = {a: exp_chebyshev_coefficients(a, tolerance, rho) for a in set(alphas)}
+        rows = [unique[a] for a in alphas]
+        length = max(map(len, rows))
+        padded = [row + [0j] * (length - len(row)) for row in rows]
+        coefs = phase * torch.tensor(padded, dtype=v.dtype, device=v.device).T[..., None]
+    else:
+        coefs = [phase * c for c in exp_chebyshev_coefficients(alpha, tolerance, rho)]
     acc = coefs[0] * v
     if len(coefs) == 1:
         return acc
+
+    def add(x: torch.Tensor, coef: complex | torch.Tensor) -> None:
+        if isinstance(coef, torch.Tensor):
+            acc.addcmul_(x, coef)  # one weight per row
+        else:
+            acc.add_(x, alpha=coef)
+
     cur = op(v)
     cur.mul_(0.5)  # T₁ = Av
-    acc.add_(cur, alpha=coefs[1])
+    add(cur, coefs[1])
     prev = v
     if step is not None:
         coefs_on_device = torch.tensor(coefs, dtype=acc.dtype, device=acc.device)
@@ -130,9 +152,9 @@ def chebyshev_exp(
             # Saves a kernel launch when using a fused gpu kernel.
             out = op(cur)
             out.sub_(prev)  # Tₖ = 2ATₖ₋₁ - Tₖ₋₂
-            acc.add_(out, alpha=coef)
+            add(out, coef)
         else:
-            # do lines 131-133 in 1 kernel for speed
+            # do the three lines above in 1 kernel for speed
             step(cur, prev, acc, coefs_on_device[k : k + 1])  # Tₖ over Tₖ₋₂
             out = prev
         prev, cur = cur, out

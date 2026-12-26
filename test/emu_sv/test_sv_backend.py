@@ -833,3 +833,18 @@ def test_jump_search_step():
     )
     no_decay = noiseless.imag_bounds()
     assert stepper.jump_search_step(all_r, noiseless, 1.0, 10.0, no_decay, 1e-6) == 10.0
+
+
+def test_mc_batch_rows_fit_in_free_gpu_memory() -> None:
+    from emu_sv.sv_backend_impl import MC_BATCH_ROW_VECTORS, mc_batch_rows
+
+    assert mc_batch_rows(100, torch.zeros(2**4, dtype=torch.complex128)) == 100  # CPU
+    state = MagicMock(is_cuda=True, element_size=lambda: 16, numel=lambda: 2**10)
+    row = MC_BATCH_ROW_VECTORS * 16 * 2**10
+    for free, rows in [(100 * row, 100), (10 * row + 1, 10), (row - 1, 1)]:
+        with (
+            patch("emu_sv.sv_backend_impl.available_memory", return_value=free),
+            patch("torch.cuda.empty_cache") as empty_cache,
+        ):
+            assert mc_batch_rows(100, state) == rows
+        empty_cache.assert_called_once()  # cached memory released before measuring

@@ -6,7 +6,7 @@ from emu_base.math.brents_root_finding import BrentsRootFinder
 from emu_base.jump_lindblad_operators import compute_noise_from_lindbladians
 from emu_sv.hamiltonians import RydbergHamiltonian, RydbergLindbladian
 from emu_sv.algebra import apply, expect_batch
-from emu_sv.time_evolution import BaseStepper, Exponentiation
+from emu_sv.time_evolution import BaseStepper, Chebyshev, Exponentiation
 from .torch import DifferentiableStateVectorEvolution
 
 JUMP_TIME_TOLERANCE_FRACTION = 0.1
@@ -27,6 +27,16 @@ MC_MAX_LOG_DECAY = 2.0
 # a tight bracket, and the evolution past the jump that it has to undo is short. In
 # the same benchmarks, 1.2 beat 1.5, 2 and 3 in nearly every case.
 MC_JUMP_PREDICTION_MARGIN = 1.2
+
+
+def _refuse_gradients(*tensors: torch.Tensor) -> None:
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        raise NotImplementedError(
+            "Gradients are not supported with Monte Carlo quantum jumps: the time "
+            "of each jump depends on the parameters, and that dependence is not "
+            "differentiated. Detach the initial state, the sequence parameters "
+            "and the noise operators to run without gradients."
+        )
 
 
 class EvolveStateVector(BaseStepper):
@@ -239,10 +249,13 @@ class EvolveMonteCarlo(BaseStepper):
         lindblad_ops: list[torch.Tensor],
         aggregated_lindblad_ops: torch.Tensor,
         n_qubits: int,
+        jump_operator_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        jump_operator_weights = expect_batch(
-            state, aggregated_lindblad_ops, n_qubits
-        ).real
+        """`jump_operator_weights`, if given, are those of `state` (see `expect_batch`)."""
+        if jump_operator_weights is None:
+            jump_operator_weights = expect_batch(
+                state, aggregated_lindblad_ops, n_qubits
+            ).real
         jumped_qubit_index, jump_operator = random.choices(
             [(qubit, op) for qubit in range(n_qubits) for op in lindblad_ops],
             weights=jump_operator_weights.view(-1).tolist(),
@@ -268,19 +281,9 @@ class EvolveMonteCarlo(BaseStepper):
         krylov_tolerance: float,
         pulser_lindblads: list[torch.Tensor],
     ) -> tuple[torch.Tensor, RydbergHamiltonian]:
-        if torch.is_grad_enabled() and (
-            any(
-                t.requires_grad
-                for t in (state, omegas, deltas, phis, full_interaction_matrix)
-            )
-            or any(op.requires_grad for op in pulser_lindblads)
-        ):
-            raise NotImplementedError(
-                "Gradients are not supported with Monte Carlo quantum jumps: the time "
-                "of each jump depends on the parameters, and that dependence is not "
-                "differentiated. Detach the initial state, the sequence parameters "
-                "and the noise operators to run without gradients."
-            )
+        _refuse_gradients(
+            state, omegas, deltas, phis, full_interaction_matrix, *pulser_lindblads
+        )
         ham = self.get_hamiltonian(
             omegas=omegas,
             deltas=deltas,
@@ -360,3 +363,159 @@ class EvolveMonteCarlo(BaseStepper):
                     torch.linalg.vector_norm(state).item() ** 2 - self.jump_threshold
                 )
         return state, ham
+
+
+class EvolveMonteCarloBatch:
+    """
+    Monte Carlo quantum jumps for a block of R trajectories (R, 2ᴺ), one per row, each
+    with its own Hamiltonian, and its own jump threshold and draws, held by the
+    `EvolveMonteCarlo` of that trajectory in `rows`. Applying H to small states is
+    bound by kernel launches, so R rows cost about as much as one.
+
+    All rows are evolved to the end of the step together; the norm does not increase,
+    so a row jumped within it if and only if its squared norm there is below its
+    threshold. Only those rows have their jump located, all together: Newton's method
+    on the squared norm, safeguarded by bisection, each iteration evolving each row
+    forward from the last time it had not jumped yet (so, unlike the Brent search of
+    `EvolveMonteCarlo`, which evolves back from the end, the step need not be cut in
+    chunks of bounded decay). Each row then jumps, and goes again from its jump time
+    to the end of the step.
+    """
+
+    def __init__(self, rows: list[EvolveMonteCarlo]) -> None:
+        self.rows = rows
+
+    def apply(
+        self,
+        dt: float,
+        omegas: torch.Tensor,
+        deltas: torch.Tensor,
+        phis: torch.Tensor,
+        interaction_matrix: torch.Tensor,
+        interaction_diag: torch.Tensor,
+        states: torch.Tensor,
+        krylov_tolerance: float,
+        pulser_lindblads: list[torch.Tensor],
+    ) -> torch.Tensor:
+        """
+        Evolve the rows of `states` over `dt`: row r with Ω, Δ, ϕ, the interaction
+        matrix and its diagonal (`BaseStepper.interaction_diagonal`) of index r.
+        """
+        _refuse_gradients(
+            states, omegas, deltas, phis, interaction_matrix, *pulser_lindblads
+        )
+        first = self.rows[0]
+        exponentiator = first.exponentiator
+        assert isinstance(exponentiator, Chebyshev)  # takes one time step per row
+        noise = compute_noise_from_lindbladians(pulser_lindblads)
+
+        def hamiltonian(rows: torch.Tensor) -> RydbergHamiltonian:
+            """The block Hamiltonian of `rows`, a tensor of row indices."""
+            return first.hamiltonian_type(
+                omegas=omegas[rows],
+                deltas=deltas[rows],
+                phis=phis[rows],
+                interaction_matrix=interaction_matrix[rows],
+                device=states.device,
+                noise=noise,
+                interaction_diag=interaction_diag[rows],
+            )
+
+        def evolve(
+            ham: RydbergHamiltonian, steps: torch.Tensor, x: torch.Tensor
+        ) -> torch.Tensor:
+            """x, the rows of `ham`, each evolved by its own time step in `steps`."""
+            steps = steps.to(device=x.device)[:, None]
+            return exponentiator(ham, steps, x, krylov_tolerance)
+
+        def thresholds(rows: torch.Tensor) -> torch.Tensor:
+            return torch.tensor(
+                [self.rows[r].jump_threshold for r in rows], dtype=torch.float64
+            )
+
+        def gaps(x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+            """‖ψ‖² minus the jump threshold, per row, on the CPU."""
+            norm: torch.Tensor = torch.linalg.vector_norm(x, dim=-1)
+            return norm.square().cpu() - thresholds(rows)
+
+        tol = dt * JUMP_TIME_TOLERANCE_FRACTION
+        if first.jump_time_tolerance is not None:
+            tol = min(tol, first.jump_time_tolerance)
+        stacked = torch.stack(pulser_lindblads)
+        aggregated_lindblad_ops = stacked.conj().transpose(1, 2) @ stacked
+        aggregated_lindblad_ops = aggregated_lindblad_ops.to(states.device)
+        nqubits = omegas.shape[-1]
+        states = states.clone()  # rows are written in place: leave the caller's alone
+
+        # `pending`: rows still short of dt, each from its own time (that of its last
+        # jump, or 0) and squared norm gap there
+        pending = torch.arange(len(self.rows))
+        times = torch.zeros(len(pending), dtype=torch.float64)
+        start_gaps = gaps(states, pending)
+        while len(pending):
+            start = states[pending]
+            end = evolve(hamiltonian(pending), dt - times, start)
+            end_gaps = gaps(end, pending)
+            crossed = end_gaps <= 0.0
+            states[pending[~crossed]] = end[~crossed]
+            if not crossed.any():
+                break
+            pending, start, times = pending[crossed], start[crossed], times[crossed]
+            # The rows that jumped: N(t) = ‖ψ(t)‖² falls to the threshold r within
+            # (0, window). Newton on N - r, with the exact N' = 2 Im❬ψ|H|ψ❭ for the
+            # non-Hermitian H = H₀ - iΓ (one product with H), in the bracket [lo, hi] it
+            # keeps shrinking, bisecting when a step would leave it. First guess: N
+            # exponential between the two ends.
+            r = thresholds(pending)
+            n0, n1 = start_gaps[crossed] + r, end_gaps[crossed] + r
+            window = dt - times
+            lo, hi = torch.zeros_like(window), window.clone()
+            t = window * (n0 / r).log() / (n0 / n1.clamp(min=1e-300)).log()
+            t = torch.where((t > 0) & (t < window), t, window / 2)  # False for NaN
+            # Each iterate is evolved forward from the state at lo, the last time the
+            # row had not jumped yet: never backwards, which would amplify the
+            # round-off of the decayed components (see `MC_MAX_LOG_DECAY`).
+            at_lo, x = start.clone(), torch.empty_like(start)  # x: state at the root
+            active = torch.arange(len(pending))
+            while len(active):
+                rows = pending[active]
+                ham = hamiltonian(rows)  # built once per iteration, used twice
+                y = evolve(ham, t[active] - lo[active], at_lo[active])
+                gap = gaps(y, rows)
+                rate = 2 * (y.conj() * (ham * y)).sum(-1).imag.cpu()
+                above = gap > 0
+                at_lo[active[above]] = y[above]
+                lo[active] = torch.where(above, t[active], lo[active])
+                hi[active] = torch.where(above, hi[active], t[active])
+                # within round-off of the threshold, or the jump time within `tol`
+                done = (gap.abs() <= 1e-14 * r[active]) | (hi[active] - lo[active] <= tol)
+                x[active[done]] = y[done]
+                newton = t[active] - gap / rate
+                inside = (newton > lo[active]) & (newton < hi[active])
+                bisect = (lo[active] + hi[active]) / 2
+                t[active[~done]] = torch.where(inside, newton, bisect)[~done]
+                active = active[~done]
+            times = times + t
+            # the jump weights of all these rows in one go, as `expect_batch` row by row:
+            # weights[j, q, k] = Tr(L†ₖLₖ ρ_q) with ρ_q the reduced state of qubit q
+            # (`expect_batch` under vmap takes about twice the kernel launches)
+            rho = torch.stack(
+                [
+                    torch.einsum("jaxb,jayb->jxy", v, v.conj())
+                    for v in (x.view(len(pending), 2**q, 2, -1) for q in range(nqubits))
+                ],
+                dim=1,
+            )
+            weights = torch.einsum("kxy,jqyx->jqk", aggregated_lindblad_ops, rho)
+            weights = weights.real.cpu()
+            for k, row in enumerate(pending.tolist()):
+                x[k] = self.rows[row].do_quantum_jump(
+                    x[k],
+                    pulser_lindblads,
+                    aggregated_lindblad_ops,
+                    nqubits,
+                    weights[k],
+                )
+            start_gaps = gaps(x, pending)
+            states[pending] = x
+        return states

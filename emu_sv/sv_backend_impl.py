@@ -9,7 +9,14 @@ from emu_sv.hamiltonians import (
     RydbergLindbladian,
 )
 
-from pulser.backend import Results, Observable, State, EmulationConfig, AggregationMethod
+from pulser.backend import (
+    Results,
+    Observable,
+    Occupation,
+    State,
+    EmulationConfig,
+    AggregationMethod,
+)
 from emu_base import (
     SequenceData,
     get_max_rss_cpu,
@@ -17,6 +24,7 @@ from emu_base import (
     is_evaluation_time,
 )
 
+from emu_base.utils import available_memory
 from emu_sv.enums import Solver, Exponentiator
 from emu_sv.state_vector import StateVector
 from emu_sv.density_matrix_state import DensityMatrix
@@ -31,7 +39,10 @@ from emu_sv.time_evolution import (
     Lanczos,
     Chebyshev,
 )
-from emu_sv.time_evolution.steppers import JUMP_TIME_TOLERANCE_FRACTION
+from emu_sv.time_evolution.steppers import (
+    JUMP_TIME_TOLERANCE_FRACTION,
+    EvolveMonteCarloBatch,
+)
 
 _TIME_CONVERSION_COEFF = 0.001  # Omega and delta are given in rad/μs, dt in ns
 
@@ -355,9 +366,14 @@ class SVBackendImpl:
         intervals.append((start, nsteps))
         return intervals
 
-    def _apply_observables(self, step_idx: int) -> None:
+    def _apply_observables(
+        self, step_idx: int, skip: typing.Container[Observable] = ()
+    ) -> None:
+        """Evaluate the observables due at `step_idx`, except those in `skip`."""
         norm_time = self.target_times[step_idx] / self.target_times[-1]
-        callbacks_for_current_time_step = self._callbacks_at(step_idx)
+        callbacks_for_current_time_step = [
+            c for c in self._callbacks_at(step_idx) if c not in skip
+        ]
         if not callbacks_for_current_time_step:
             return
         norm = self.state.norm()
@@ -484,3 +500,147 @@ class SVBackendImpl:
             self.step(start, end)
 
         return self.results
+
+
+# State-sized tensors a row of a Monte Carlo batch holds at its peak (the block and its
+# copies in the jump search, the Chebyshev recurrence): up to 11.5 measured at n = 14-16
+# on CUDA (more at small n, where the memory does not matter), with a margin.
+MC_BATCH_ROW_VECTORS = 13
+# Monte Carlo trajectories run in batches up to this many simulated qubits. Batching saves
+# the per-trajectory work (kernel launches, Python), which dominates small states; from
+# about 20 qubits one trajectory alone fills a GPU, and one by one is faster (on an A100).
+MC_BATCH_MAX_QUBITS = 18
+
+
+def mc_batch_rows(requested: int, state: torch.Tensor) -> int:
+    """
+    The rows of a Monte Carlo batch, at most `requested`, that fit in the free memory
+    of the GPU of `state` (a trajectory's state vector); not capped on the CPU. The
+    memory torch's caching allocator holds unused (e.g. the previous batch's) is
+    released first: `available_memory` counts it as free, but its fragments could not
+    serve the new batch's large blocks.
+    """
+    if not state.is_cuda:
+        return requested
+    torch.cuda.empty_cache()
+    free = available_memory(state.device)
+    assert free is not None  # always known on CUDA
+    row = MC_BATCH_ROW_VECTORS * state.numel() * state.element_size()
+    return max(1, min(requested, free // row))
+
+
+def run_monte_carlo_batch(impls: list[SVBackendImpl]) -> list[Results]:
+    """
+    Run the Monte Carlo trajectories of `impls` together, as the rows of one block of
+    states (see `EvolveMonteCarloBatch`); each keeps its own observables and results.
+    They must simulate the same number of qubits, but may have different bad atoms.
+    Every row's Hamiltonian is constant within its fused intervals, so the block is
+    evolved over the intervals between the ends of any of them.
+    """
+    first = impls[0]
+    device = first.state.data.device
+
+    def sample(impl: SVBackendImpl) -> tuple[int, ...]:
+        """
+        Trajectories of the same noisy sample share these objects (PulserData). Those
+        of `impl` itself are its own when it has bad atoms (`init_dark_qubits`).
+        """
+        data = impl._data
+        return tuple(map(id, (data.omega, data.delta, data.phi, data.interaction_matrix)))
+
+    samples = {sample(impl): impl for impl in impls}  # one trajectory of each sample
+
+    def per_sample(start: int, end: int) -> dict[tuple[int, ...], tuple[typing.Any, ...]]:
+        """
+        The interaction matrix, its diagonal and the Hamiltonian of each sample, for
+        the step from `start` to `end` (as `SVBackendImpl._evolve_step`): built once
+        per sample, not per trajectory.
+        """
+        midpoint = first._midpoint(start, end)
+        out = {}
+        for key, impl in samples.items():
+            matrix = impl.interaction_matrix(midpoint)[0]
+            diag = impl.stepper.interaction_diagonal(matrix, device)
+            ham = typing.cast(EvolveMonteCarlo, impl.stepper).get_hamiltonian(
+                omegas=impl.omega[start],
+                deltas=impl.delta[start],
+                phis=impl.phi[start],
+                pulser_lindblads=impl.pulser_lindblads,
+                interaction_matrix=matrix,
+                device=device,
+                interaction_diag=diag,
+            )
+            out[key] = (matrix, diag, ham)
+        return out
+
+    ends = sorted({end for i in samples.values() for _, end in i.fused_intervals()})
+    intervals = list(zip([0] + ends[:-1], ends))
+
+    def observe(step_idx: int, states: torch.Tensor, shared: dict) -> None:
+        """
+        The observables of every row at `step_idx`, with the Hamiltonians of `shared`
+        (`per_sample`). Occupations are computed for the whole block at once (of the
+        normalised rows, as `_apply_observables` does); evaluated row by row, small
+        states pay for their kernel launches many times.
+        """
+        callbacks = first._callbacks_at(step_idx)
+        occupations = [c for c in callbacks if type(c) is Occupation]
+        if occupations:
+            probabilities = states.abs().square()
+            probabilities /= probabilities.sum(-1, keepdim=True)
+            values = torch.stack(
+                [
+                    probabilities.view(len(impls), 2**i, 2, -1)[:, :, 1].sum((1, 2))
+                    for i in range(first.n_simulated)
+                ],
+                dim=-1,
+            ).cpu()
+            time = first.target_times[step_idx] / first.target_times[-1]
+            for impl, value in zip(impls, values):
+                if impl.good_qubits is not None:  # the bad atoms are in the ground state
+                    simulated, value = value, value.new_zeros(impl.nqubits)
+                    value[impl.good_qubits] = simulated
+                for occupation in occupations:
+                    impl.results._store(observable=occupation, time=time, value=value)
+        if len(occupations) == len(callbacks):
+            return
+        for impl, state in zip(impls, states):
+            # not a view: deep-copying one (`StateResult`) copies the whole block
+            impl.state.data = state.clone()
+            # observables such as the energy need each row's own Hamiltonian
+            impl._current_H = shared[sample(impl)][2]
+            impl._apply_observables(step_idx, skip=occupations)
+
+    # at t == 0 for pulser compatibility
+    observe(0, torch.stack([impl.state.data for impl in impls]), per_sample(0, 1))
+    # statistics (time, memory, a log line per step) are not aggregated over
+    # trajectories (AggregationMethod.SKIP): only the first trajectory records them
+    first.statistics.timestep_count = len(intervals)
+    stepper = EvolveMonteCarloBatch(
+        [typing.cast(EvolveMonteCarlo, impl.stepper) for impl in impls]
+    )
+    for start, end in intervals:
+        dt = first.target_times[end] - first.target_times[start]
+        # the previous step's Hamiltonians (they hold diagonals) go before new ones come
+        for impl in impls:
+            impl._current_H = None
+        shared = {}
+        shared = per_sample(start, end)
+        # a block's Ω, Δ, ϕ go to the device, unlike a state vector's 0-d ones: the
+        # block Hamiltonian applies them as per-row tensors
+        states = stepper.apply(
+            dt * _TIME_CONVERSION_COEFF,
+            torch.stack([impl.omega[start] for impl in impls]).to(device),
+            torch.stack([impl.delta[start] for impl in impls]).to(device),
+            torch.stack([impl.phi[start] for impl in impls]).to(device),
+            torch.stack([shared[sample(impl)][0] for impl in impls]),
+            torch.stack([shared[sample(impl)][1] for impl in impls]),
+            torch.stack([impl.state.data for impl in impls]),
+            first._config.krylov_tolerance,
+            first.pulser_lindblads,
+        )
+        for impl, state in zip(impls, states):
+            impl.state.data = state
+        observe(end, states, shared)
+        first._save_statistics(end)
+    return [impl.results for impl in impls]

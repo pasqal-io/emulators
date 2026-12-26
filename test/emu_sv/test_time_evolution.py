@@ -545,3 +545,105 @@ def test_lanczos_memory_accounting(cap: int) -> None:
             )
             bound = 1 + cap + max(KRYLOV_EXTRA_VECTORS, ham.working_vectors)
             assert result <= bound + workspace + 0.01
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("noise_kind", [None, "relaxation", "eff_noise"])
+def test_chebyshev_block_one_dt_per_row(noise_kind: str | None) -> None:
+    """A block of states, each row with its own H and dt, forward, backward and zero."""
+    torch.manual_seed(1337)
+    N, tolerance = 4, 1e-10
+    dts = [1.0, -0.3, 0.0, 0.05]
+    noise = make_noise(noise_kind) if noise_kind else None
+    params = [get_randn_ham_params(N, with_phase=True) for _ in dts]
+    rows = [make_noisy_hamiltonian(p, noise) for p in params]
+    block = RydbergHamiltonian(
+        *(torch.stack(t) for t in zip(*params)),
+        device=torch.device(device),
+        noise=noise,
+        interaction_diag=torch.stack([row.interaction_diag for row in rows]),
+    )
+    state_in = torch.stack([get_randn_state(N, device=device) for _ in dts])
+    dt = torch.tensor(dts, dtype=torch.float64, device=device)[:, None]
+
+    state_out = Chebyshev()(block, dt, state_in, tolerance)
+    for r, p in enumerate(params):
+        h = dense_rydberg_hamiltonian(*p, noise=noise).to(state_in.device)
+        expected = torch.linalg.matrix_exp(-1j * dts[r] * h) @ state_in[r]
+        assert torch.allclose(expected, state_out[r], atol=10 * tolerance)
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+def test_monte_carlo_batch_matches_rows() -> None:
+    """
+    Rows of a batch follow the trajectories of `EvolveMonteCarlo`: with the same
+    thresholds and draws, rows 0 and 2 never jump and row 1 jumps (maybe more than
+    once), at the same times to within the jump time tolerance.
+    """
+    import random
+    from emu_sv.time_evolution.steppers import EvolveMonteCarlo, EvolveMonteCarloBatch
+
+    torch.manual_seed(1337)
+    N, dt, tolerance = 4, 1.0, 1e-10
+    relaxation = torch.zeros(2, 2, dtype=torch.complex128)
+    relaxation[0, 1] = 1.5
+    lindblads = [relaxation]
+    params = [get_randn_ham_params(N, with_phase=True) for _ in range(3)]
+    states = torch.stack([get_randn_state(N, device=device) for _ in params])
+    states /= torch.linalg.vector_norm(states, dim=-1, keepdim=True)
+
+    def stepper(threshold: float) -> EvolveMonteCarlo:
+        s = EvolveMonteCarlo(Chebyshev(), 100, RydbergHamiltonian, 1e-9)
+        s.jump_threshold = threshold
+        return s
+
+    thresholds = [1e-300, 0.9, 1e-300]  # rows 0 and 2 never get there
+    rows = [stepper(t) for t in thresholds]
+    diags = torch.stack([rows[0].interaction_diagonal(p[3], device) for p in params])
+    random.seed(7)
+    out = EvolveMonteCarloBatch(rows).apply(
+        dt,
+        *(torch.stack(t) for t in zip(*params)),
+        diags,
+        states,
+        tolerance,
+        lindblads,
+    )
+    assert rows[1].jump_threshold != 0.9  # row 1 jumped
+    for r, (p, threshold) in enumerate(zip(params, thresholds)):
+        reference = stepper(threshold)  # draws a threshold: before seeding
+        random.seed(7)
+        expected, _ = reference.apply(dt, *p[:3], p[3], states[r], tolerance, lindblads)
+        assert torch.allclose(out[r], expected, atol=1e-10)
+
+
+@pytest.mark.usefixtures("restore_rng_state")
+@pytest.mark.parametrize("dt, threshold", [(4.0, 0.02), (8.0, 0.001)])
+def test_monte_carlo_batch_long_step_strong_decay(dt: float, threshold: float) -> None:
+    """
+    A long step under strong relaxation from |r…r⟩: the norm falls fast, then levels
+    off, so the first guess of the jump time overshoots. The batch must still follow
+    `EvolveMonteCarlo`: its search never evolves a decayed state backwards.
+    """
+    import random
+    from emu_sv.time_evolution.steppers import EvolveMonteCarlo, EvolveMonteCarloBatch
+
+    torch.manual_seed(7)
+    N = 4
+    relaxation = torch.zeros(2, 2, dtype=torch.complex128)
+    relaxation[0, 1] = 3.0
+    params = get_randn_ham_params(N, with_phase=True)
+    state = torch.zeros(2**N, dtype=torch.complex128)
+    state[-1] = 1.0
+    row, reference = (
+        EvolveMonteCarlo(Chebyshev(), 100, RydbergHamiltonian, 1e-9) for _ in range(2)
+    )
+    row.jump_threshold = reference.jump_threshold = threshold
+    diag = row.interaction_diagonal(params[3], device)
+    random.seed(3)
+    out = EvolveMonteCarloBatch([row]).apply(
+        dt, *(t[None] for t in params), diag[None], state[None], 1e-10, [relaxation]
+    )
+    random.seed(3)
+    expected, _ = reference.apply(dt, *params, state, 1e-10, [relaxation])
+    assert torch.allclose(out[0], expected, atol=1e-9)

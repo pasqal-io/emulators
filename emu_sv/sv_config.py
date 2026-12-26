@@ -69,6 +69,12 @@ class SVConfig(EmulationConfig):
             Monte Carlo quantum jump noise, but not for density-matrix (Lindblad
             equation) evolution. It does not use max_krylov_dim (gradients are still
             computed with Lanczos).
+        mc_batch_size: How many Monte Carlo trajectories to evolve together, as the
+            rows of one block of states. Small systems run much faster in batches,
+            at the cost of mc_batch_size states in memory (on a GPU, a batch has at
+            most the rows that fit). Needs the CHEBYSHEV exponentiator (the default
+            for Monte Carlo); 1 evolves them one by one, as is always done above 18
+            simulated qubits, where batches are not faster.
         kwargs: arguments that are passed to the base class
 
     Examples:
@@ -98,14 +104,20 @@ class SVConfig(EmulationConfig):
         log_file: pathlib.Path | None = None,
         solver: Solver = Solver.DEFAULT,
         exponentiator: Exponentiator = Exponentiator.DEFAULT,
+        mc_batch_size: int = 1,
         **kwargs: Any,
     ):
         if not isinstance(solver, Solver):
             solver = Solver(solver)
         if not isinstance(exponentiator, Exponentiator):
             exponentiator = Exponentiator(exponentiator)
+        if mc_batch_size < 1:
+            raise ValueError(f"mc_batch_size must be at least 1, got {mc_batch_size}")
+        if mc_batch_size > 1 and exponentiator == Exponentiator.LANCZOS:
+            raise ValueError("mc_batch_size > 1 needs the CHEBYSHEV exponentiator.")
         super().__init__(
             exponentiator=exponentiator,
+            mc_batch_size=mc_batch_size,
             solver=solver,
             dt=dt,
             max_krylov_dim=max_krylov_dim,
@@ -141,6 +153,7 @@ class SVConfig(EmulationConfig):
             "log_file",
             "solver",
             "exponentiator",
+            "mc_batch_size",
         }
 
     def move_observable_tensors_to_correct_device(self) -> None:
